@@ -1,0 +1,12 @@
+FROM ghcr.io/geode-sdk/geode:windows
+
+# Local reproducibility wrapper around the official Geode cross-compile image.
+# Already contains: clang/lld, CMake 4.x, Ninja, Geode CLI 4.x, Win64 toolchain.
+WORKDIR /workspace
+ENV RECORDER_ROOT=/workspace
+
+# The upstream image auto-pulls the latest community bindings on first
+# configure; that branch currently breaks Win64 codegen. Pin to the commit
+# shipped in the image, which is known to work for GD 2.2091.
+RUN rm -f /bindings/.pull-latest-promise
+LABEL org.opencontainers.image.description="Build environment for the VAAPI Wine recorder mod and its native helper"

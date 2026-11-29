@@ -1,0 +1,163 @@
+{
+  "geode": "6.0.0",
+  "gd": {
+    "win": "2.2091"
+  },
+  "id": "wing.vaapi-recorder",
+  "name": "VAAPI Recorder",
+  "version": "v0.7.6",
+  "developer": "wing",
+  "description": "Records Geometry Dash on Wine with a native AV1 VAAPI helper and optional FMOD audio capture.",
+  "tags": ["utility", "performance"],
+  "settings": {
+    "record-keybind": {
+      "type": "keybind",
+      "name": "Restart & Record / Stop",
+      "description": "Resets the current level to the beginning and starts recording. Press again to stop and finalize the video.",
+      "default": "Ctrl+Shift+R",
+      "category": "gameplay"
+    },
+    "recording-title": {
+      "type": "title",
+      "name": "Recording"
+    },
+    "use-game-resolution": {
+      "type": "bool",
+      "name": "Match Game Resolution",
+      "description": "Recommended. Records at the game's actual frame size so the video is never cropped or letterboxed.",
+      "default": true
+    },
+    "fps": {
+      "type": "int",
+      "name": "Output FPS",
+      "default": 60,
+      "min": 1,
+      "max": 120
+    },
+    "width": {
+      "type": "int",
+      "name": "Output Width (manual)",
+      "description": "Used only when Match Game Resolution is disabled.",
+      "default": 1280,
+      "min": 320,
+      "max": 3840
+    },
+    "height": {
+      "type": "int",
+      "name": "Output Height (manual)",
+      "description": "Used only when Match Game Resolution is disabled.",
+      "default": 720,
+      "min": 240,
+      "max": 2160
+    },
+    "endscreen-seconds": {
+      "type": "float",
+      "name": "Extra Seconds After Level End",
+      "default": 3.4,
+      "min": 0.0,
+      "max": 30.0
+    },
+    "frame-queue-depth": {
+      "type": "int",
+      "name": "Frame Queue Depth",
+      "description": "Buffered RGBA frames between capture and IPC. Higher values smooth out socket stalls but use more RAM; when full, the recorder sends duplicate frames instead of blocking gameplay.",
+      "default": 3,
+      "min": 1,
+      "max": 8
+    },
+    "record-audio": {
+      "type": "bool",
+      "name": "Record Game Audio",
+      "description": "Captures the final FMOD mix as lossless 32-bit stereo FLAC alongside the AV1 video. Disable for video-only recordings.",
+      "default": true
+    },
+    "force-tps": {
+      "type": "bool",
+      "name": "Force High TPS While Recording",
+      "description": "Runs the game in fixed 240 Hz simulation substeps while keeping real-time game speed, so the preview and recorded audio stay in sync. Disable if the extra simulation work reduces performance.",
+      "default": true
+    },
+    "hide-preview": {
+      "type": "bool",
+      "name": "Hide Game Preview While Capturing",
+      "description": "Avoids double-rendering during FBO capture.",
+      "default": false
+    },
+    "encoder-title": {
+      "type": "title",
+      "name": "AV1 Encoding"
+    },
+    "global-quality": {
+      "type": "int",
+      "name": "CQP Quality (-global_quality)",
+      "description": "Constant-quality level 1-51. Lower means better quality and larger files. 0 is invalid because ffmpeg treats it as unset.",
+      "default": 20,
+      "min": 1,
+      "max": 51
+    },
+    "async-depth": {
+      "type": "int",
+      "name": "Async Depth (-async_depth)",
+      "description": "Encoding parallelism. Higher may improve throughput; lower reduces latency and memory use.",
+      "default": 4,
+      "min": 1,
+      "max": 64
+    },
+    "b-depth": {
+      "type": "int",
+      "name": "B-frame Depth (-b_depth)",
+      "description": "Higher can improve compression at the cost of encoding work.",
+      "default": 1,
+      "min": 1,
+      "max": 4
+    },
+    "keyframe-seconds": {
+      "type": "float",
+      "name": "Keyframe Interval (seconds)",
+      "description": "Converted to ffmpeg -g using Output FPS. Shorter intervals are easier to seek and edit.",
+      "default": 2.0,
+      "min": 0.5,
+      "max": 10.0
+    },
+    "tile-layout": {
+      "type": "string",
+      "name": "Tile Layout (-tiles)",
+      "description": "Optional AV1 tiling. Auto omits -tiles; fixed layouts can help at high resolution.",
+      "default": "Auto",
+      "one-of": ["Auto", "2x1", "2x2", "4x2"]
+    },
+    "helper-title": {
+      "type": "title",
+      "name": "Native Helper"
+    },
+    "helper-path": {
+      "type": "string",
+      "name": "Helper Unix Path",
+      "description": "Absolute Linux path inside the Bottles sandbox. Must not contain spaces.",
+      "default": "/home/wing/.var/app/com.usebottles.bottles/data/bottles/bottles/Geometry-Dash/drive_c/geode-recorder/vaapi-recorder-helper"
+    },
+    "ipc-port": {
+      "type": "int",
+      "name": "Local IPC Port",
+      "default": 27183,
+      "min": 1024,
+      "max": 65535
+    },
+    "ffmpeg-path": {
+      "type": "string",
+      "name": "ffmpeg Path (in sandbox)",
+      "default": "/usr/bin/ffmpeg"
+    },
+    "vaapi-device": {
+      "type": "string",
+      "name": "VAAPI Render Node",
+      "default": "/dev/dri/renderD128"
+    },
+    "output-directory": {
+      "type": "string",
+      "name": "Output Directory (Unix path)",
+      "description": "Directory inside the Bottles sandbox. Keep it free of spaces; the native helper creates it.",
+      "default": "/home/wing/.var/app/com.usebottles.bottles/data/bottles/bottles/Geometry-Dash/drive_c/vaapi-recorder-renders"
+    }
+  }
+}

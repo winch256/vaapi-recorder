@@ -1,0 +1,154 @@
+# Testing Checklist
+
+Run these after each build, and again after changing protocol, capture, or encoder settings. Phases 0-6, the frame queue, `/dev/shm` buffering, and optional FMOD/FLAC audio capture are implemented.
+
+## 0. Build/test setup (host)
+
+```sh
+cd ~/gd-mod-workspace/vaapi-recorder
+./container/build-image.sh
+./container/build-all.sh
+```
+
+Expected:
+
+* `mod/build-win/wing.vaapi-recorder.geode` exists.
+* `helper/bin/vaapi-recorder-helper` is a native ELF with bundled C++ runtimes, owned by your user.
+
+## 1. Preflight (host + Bottles sandbox)
+
+```sh
+./container/preflight.sh
+```
+
+Checks: Podman image, host/sandbox `av1_vaapi`, CQP `-global_quality` encode, Bottles paths, Wine `start /unix`, and helper install state.
+
+## 2. Helper protocol self-test
+
+Launch the helper directly, then run the Python client:
+
+```sh
+source container/env.sh
+OUT="$OUTPUT_DIR/protocol-test.mp4"
+rm -f "$OUT"*
+
+flatpak run --command=sh "$BOTTLE_APP_ID" -c \
+  "'$HELPER_BIN' --port 27183 --token 123456789 --width 640 --height 360 \
+   --fps 60 --codec 2 --global-quality 20 --async-depth 4 --b-depth 1 --gop 120 \
+   --tiles 0x0 --tile-groups 1 --output '$OUT' \
+   --ffmpeg /usr/bin/ffmpeg --device /dev/dri/renderD128" \
+   >/tmp/opencode/helper-test.log 2>&1 &
+
+python3 scripts/helper-selftest.py --port 27183 --token 123456789 \
+  --width 640 --height 360 --fps 60 --codec 2 --global-quality 20 \
+  --async-depth 4 --b-depth 1 --gop 120 --tiles 0x0 --tile-groups 1 \
+  --frames 120 --audio-rate 48000 --audio-channels 2 --output "$OUT"
+```
+
+Expected client output:
+
+```
+audio: 48000 Hz / 2 ch
+acknowledged output: .../protocol-test.mp4
+final output: .../protocol-test.mp4
+ok: True frames: 120 ffmpeg_exit: 0
+```
+
+Expected verification:
+
+```sh
+cat "$OUT.status.json"
+ffprobe -v error -show_entries \
+  stream=codec_name,codec_type,width,height,nb_frames,sample_rate,channels \
+  -of default=nw=1 "$OUT"
+```
+
+`codec_name=av1`, `codec_type=video`, `640x360`, `nb_frames=120`; also `codec_name=flac`, `codec_type=audio`, `sample_rate=48000`, `channels=2`. The client generates a 440 Hz sine so audio is easy to identify. The client also verifies the ack path, the final status path over TCP, and that the final file exists on storage. Add `--no-audio` for the video-only path and confirm no audio stream is present.
+
+### RAM buffering check
+
+```sh
+ls /dev/shm/vaapi-recorder-* 2>/dev/null || echo 'no RAM temp files left'
+```
+
+Expected: no leftover `vaapi-recorder-*` files after the helper exits. While an audio recording is active, `/dev/shm/vaapi-recorder-XXXXXX` (video), `.pcm`, and `.log` should exist; after video finalization a `.mux.mp4` appears briefly. No output MP4 should appear in `OUTPUT_DIR` until ffmpeg and the RAM mux both succeed.
+
+## 3. Direct-setting and suffix checks
+
+* Repeat the self-test with `--global-quality 1 --async-depth 64 --b-depth 4 --gop 30`.
+* Repeat with `--global-quality 51 --async-depth 1 --b-depth 1 --gop 600 --tiles 2x2`.
+* Try `--tiles 4x2` and `--tiles 0x0`; both should encode successfully.
+* Create a dummy existing output file and re-run: both the ack and final status should print a `_2.mp4` path, the new video should be written there, and the original should remain untouched.
+* Confirm no warning like `No quality level set` appears in `<output>.ffmpeg.log` for valid qualities (1-51).
+* Confirm invalid values (e.g. `--global-quality 0`) are rejected by the helper with exit code 2 and a CLI error message.
+
+### Resolution regression check
+
+* With Match Game Resolution enabled, a 1920x1080 game window must log `Recording at game resolution 1920x1080`. Wine sometimes reports an odd framebuffer height; the mod rounds odd dimensions down instead of up to 1082.
+* AMD VAAPI AV1 on this stack codes a requested 1920x1080 frame as 1920x1082. GStreamer/Nautilus report the coded AV1 height, so `1920 x 1082` in GNOME Files is expected and is not changed by MP4 `clap` metadata or by rewriting `render_size` in the AV1 bitstream.
+* The helper probes one decoded frame and writes a `clap` atom with `crop_bottom=2`. FFmpeg/VLC honor that crop, so playback shows `1920x1080` without the two padded black rows. Both expectations should hold at once:
+
+  ```sh
+  ffprobe -v error -select_streams v:0 -show_entries frame=width,height \
+    -of csv=p=0 -read_intervals '%+#1' "$OUT"
+  # 1920,1082
+
+  ffmpeg -v error -i "$OUT" -map 0:v:0 -frames:v 1 \
+    -pix_fmt rgba -f rawvideo - 2>/dev/null | wc -c
+  # 8294400
+  ```
+
+### Discard/continue check
+
+```sh
+OUT="$OUTPUT_DIR/discard-test.mp4"
+rm -f "$OUT"*
+# launch the helper as in section 2, then:
+python3 scripts/helper-selftest.py --port 27183 --token 123456789 \
+  --width 640 --height 360 --fps 60 --codec 2 --global-quality 20 \
+  --async-depth 4 --b-depth 1 --gop 120 --tiles 0x0 --tile-groups 1 \
+  --frames 120 --audio-rate 48000 --audio-channels 2 \
+  --reset-after 30 --reset-after 60 --output "$OUT"
+```
+
+Expected client output includes `discarded 30 frames; continuing at ...` then `discarded 60 frames; continuing at ...` (using the self-test's cumulative loop counter), with final `frames: 60` — only the surviving attempt. Confirm the final `.status.json` reports `ok: true`, the helper log contains two `discarding attempt` lines, the final MP4 has one video and one audio stream matching that duration, no partial file from a discarded attempt remains in the output directory, and no stale `/dev/shm/vaapi-recorder-*` file remains. Omit the second `--reset-after` for a single discard, and repeat with `--no-audio` to check video-only discard.
+
+## 4. Wine launch / IPC smoke test
+
+With GD running in the bottle, start a recording and check:
+
+* A `vaapi-recorder-helper` native process exists.
+* Geode log shows `Recording started ... AV1 CQP ..., async_depth ..., b_depth ..., gop ..., tiles ..., audio 48000 Hz/2 ch` (or `audio disabled`) and `Audio tap attached` when audio is enabled.
+* The level info screen shows a small **REC** button in the top-left corner, below the back button, without covering level stats or play controls.
+* Stopping produces an in-game "Recording saved: <filename>" notice with the path from `FinalStatus` (not just the earlier ack).
+* `status.json` says `"ok": true`, the MP4 probes as AV1 plus FLAC, and playback contains both picture and game audio.
+* Changing **CQP Quality**, **Async Depth**, **B-frame Depth**, **Keyframe Interval**, **Tile Layout**, or **Record Game Audio** in the Geode settings menu changes the next recording's helper log.
+* No orphan helper remains after GD exits.
+
+## 5. In-game capture
+
+* Open a level's info screen and click **REC**; confirm it plays the level and `Recording started` appears in the Geode log without pressing the shortcut.
+* In a level, press `Ctrl+Shift+R`; confirm the player restarts at the beginning and recording starts. Press it again and confirm a "Stopping recording; finalizing AV1 video..." notice followed by the saved-file notice.
+* Die and respawn during a recording. Confirm the helper log shows a discard, the IPC worker continues without a new helper process, no partial MP4 appears in the output directory, and the final video contains only the attempt after the last respawn.
+* Finish the level (or quit) to stop; verify output duration and frame rate. With **Force High TPS** on, the preview should run at normal speed (not a quarter-speed slow motion) and the final video/audio duration should match the attempt. Time warp can still intentionally change wall-clock duration.
+* Play music/effects while recording; confirm the final MP4 has audible stereo audio in sync after a reset. Disable **Record Game Audio** and confirm the next file has no audio stream.
+* Repeat with **Force High TPS** enabled. The on-screen preview must move at normal speed, the Geode audio counters must show few dropped/underrun frames, and the final audio must not skip or run ahead of the video. Toggle the setting off and compare duration/sync.
+* Verify aspect ratio at the game's native frame size and with `Match Game Resolution` disabled.
+* Record the same level twice and confirm `<level>_<id>_2.mp4` is created.
+* If ffmpeg fails, confirm an in-game error notification includes a reason and the `.ffmpeg.log` path.
+* Default `hide-preview` stays off; if the temporary upside-down shader layer is distracting, enable it and re-test.
+
+### Frame queue check
+
+* With the default queue depth of 3, play normally and confirm the Geode log ends with `Frame handoff: sent ...` including `audio: 48000 Hz/2 ch`.
+* To force backpressure, set `Frame Queue Depth` to 1 and record at 1080p/60. Gameplay should remain responsive; `duplicated` should be greater than zero when the worker falls behind, and the final video duration should still match the attempt.
+* Confirm `audio underrun frames` stays low during normal play. Brief underruns are padded with silence and do not shift A/V sync.
+* After a death/respawn, confirm `dropped` increases only for stale frames, the PCM ring is cleared, and the final video/audio still contains only the surviving attempt.
+
+## 6. Regression / compatibility
+
+* EclipseMenu remains installed and unaffected; this mod has no dependency on it.
+* Mod loads with GD 2.2091 and Geode 6.x in the configured bottle.
+* Settings changes take effect on the next recording without restarting GD.
+* `h264_vaapi`/`hevc_vaapi` are no longer selectable; only AV1 appears in settings and helper validation.
+* Quality/speed presets no longer appear; the direct encoder settings do.

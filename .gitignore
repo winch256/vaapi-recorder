@@ -1,0 +1,19 @@
+# Build artifacts
+mod/build-win/
+helper/bin/
+*.geode
+*.dll
+*.obj
+*.lib
+*.pdb
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store

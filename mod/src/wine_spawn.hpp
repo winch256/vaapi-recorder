@@ -1,0 +1,34 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+#include "../../shared/protocol.hpp"
+
+namespace vaapi_recorder {
+
+struct LaunchInfo {
+    std::string helperPath;
+    std::string ffmpegPath;
+    std::string device;
+    std::string output;
+    uint16_t port = 0;
+    uint64_t token = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t fps = 60;
+    uint32_t codec = static_cast<uint32_t>(protocol::Codec::AV1);
+    uint32_t quality = 20;
+    uint32_t asyncDepth = 4;
+    uint32_t bDepth = 1;
+    uint32_t gop = 120;
+    uint32_t tileColumns = 0;
+    uint32_t tileRows = 0;
+    uint32_t tileGroups = 1;
+};
+
+/// Launches the native Linux helper from the Windows mod through Wine's
+/// `start /unix`. The helper path and all arguments must be space-free.
+bool spawnHelper(LaunchInfo const& info, std::string& error);
+
+} // namespace vaapi_recorder
