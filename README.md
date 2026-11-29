@@ -53,4 +53,5 @@ Use the small **REC** button at the top-left of a level's info screen to start p
 * **Record Game Audio** is on by default. It captures the final FMOD master mix as stereo float PCM and muxes it into lossless 32-bit FLAC; disable it for video-only recordings.
 * The helper encodes video and buffers audio in `/dev/shm`, then copies the finalized MP4 to storage only after ffmpeg succeeds; discarded or failed attempts leave no partial video.
 * FLAC stays inside the existing `.mp4` output; ffmpeg and VLC support it, but some older players expect AAC in MP4.
-* `hide-preview` remains off by default; enable it in settings if the temporary on-screen flip during capture is distracting.
+* Shader layers are flipped only inside the capture FBO, so the on-screen preview stays upright and the game remains fully playable while recording.
+* `hide-preview` remains off by default; enable it only if you prefer a clean screen without the game view during recording.

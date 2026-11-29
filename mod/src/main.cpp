@@ -455,7 +455,13 @@ class $modify(PlayLayerHook, PlayLayer) {
 
 class $modify(ShaderLayerHook, ShaderLayer) {
     void visit() {
-        if (Recorder::get().isRecording()) {
+        // Capture renders the scene with an inverted-Y projection so the
+        // bottom-up glReadPixels rows come out upright. Shader layers draw
+        // their own fullscreen quad and ignore that projection, so they must
+        // be flipped for the FBO render only. g_capturing is set strictly
+        // around Recorder::captureFrame(), so the normal on-screen visit is
+        // left alone and the player can see the game normally while recording.
+        if (g_capturing) {
             setScaleY(-1);
             ShaderLayer::visit();
             setScaleY(1);

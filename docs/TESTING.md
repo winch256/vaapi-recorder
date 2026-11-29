@@ -136,7 +136,8 @@ With GD running in the bottle, start a recording and check:
 * Verify aspect ratio at the game's native frame size and with `Match Game Resolution` disabled.
 * Record the same level twice and confirm `<level>_<id>_2.mp4` is created.
 * If ffmpeg fails, confirm an in-game error notification includes a reason and the `.ffmpeg.log` path.
-* Default `hide-preview` stays off; if the temporary upside-down shader layer is distracting, enable it and re-test.
+* Play a level with shader effects while recording; confirm the on-screen preview stays upright and playable, while the final video is also upright.
+* Default `hide-preview` stays off; enable it only to hide the game preview entirely during capture, not to fix orientation.
 
 ### Frame queue check
 

@@ -137,7 +137,7 @@ All integers little-endian.
 ## 9. Known behavior / risks
 
 * `glReadPixels` still costs time each capture, but the bounded frame queue keeps TCP backpressure off the game thread. Force High TPS now uses fixed 240 Hz substeps instead of shrinking `dt`, so the preview and FMOD audio stay at real-time speed. If extra simulation work is too costly, lower **Frame Queue Depth**, disable **Force High TPS While Recording**, or enable **Hide Game Preview While Capturing**.
-* Shader layers are temporarily flipped while capturing; `hide-preview` hides that from the on-screen view. It remains off by default.
+* Shader layers are flipped only inside the capture FBO (`g_capturing` guard), never on the normal on-screen render, so the preview stays upright while recording. `hide-preview` is an optional full preview mask, off by default.
 * Geometry Dash time warp can still make wall-clock duration differ from gameplay time, but forced TPS no longer slows the game. Audio is paced by video frame index, so short PCM underruns are padded with silence and overflow drops the oldest samples instead of letting audio lag behind the picture.
 * VP9 VAAPI does not work on this GPU stack; it is not offered.
 * Helper paths and output paths must remain space-free because Wine `start /unix` receives them as separate arguments.
