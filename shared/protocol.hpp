@@ -5,11 +5,12 @@
 namespace vaapi_recorder::protocol {
 
 constexpr uint32_t kMagic = 0x57415231;        // "WAR1"
-constexpr uint32_t kVersion = 6;               // typed frames + FMOD PCM audio input
+constexpr uint32_t kVersion = 7;               // typed frames + PCM audio + session abort
 constexpr uint8_t kAckAccepted = 1;
 constexpr uint8_t kAckRejected = 0;
 constexpr uint32_t kFinalFrameIndex = 0xFFFFFFFFu;
 constexpr uint32_t kResetFrameIndex = 0xFFFFFFFEu; // discard attempt, keep session
+constexpr uint32_t kAbortFrameIndex = 0xFFFFFFFDu; // discard everything, end session
 constexpr uint32_t kStatusMagic = 0x57415354;  // "WAST"
 
 // AV1 is the only encoder exposed by the mod. Keeping the numeric value from

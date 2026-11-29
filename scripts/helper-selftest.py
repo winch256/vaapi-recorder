@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Protocol v6 self-test: stream synthetic RGBA frames and float PCM to the helper."""
+"""Protocol v7 self-test: stream synthetic RGBA frames and float PCM to the helper."""
 
 import argparse
 import array
@@ -11,10 +11,11 @@ import sys
 import time
 
 MAGIC = 0x57415231
-VERSION = 6
+VERSION = 7
 CODEC_AV1 = 2
 FINAL_FRAME_INDEX = 0xFFFFFFFF
 RESET_FRAME_INDEX = 0xFFFFFFFE
+ABORT_FRAME_INDEX = 0xFFFFFFFD
 STATUS_MAGIC = 0x57415354
 VIDEO = 0
 AUDIO = 1
@@ -97,6 +98,10 @@ def main() -> None:
     parser.add_argument(
         "--reset-after", type=int, action="append", default=[],
         help="after this many frames in an attempt, discard it and keep streaming (repeatable)",
+    )
+    parser.add_argument(
+        "--abort", action="store_true",
+        help="abort the session instead of finalizing; no video should be written",
     )
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
@@ -192,6 +197,13 @@ def main() -> None:
                 break
         else:
             index += 1
+
+    if args.abort:
+        if not send_failed:
+            send_message(sock, VIDEO, ABORT_FRAME_INDEX, b"")
+        print(f"abort requested; no video should be written to {actual_path}")
+        sock.close()
+        return
 
     # Explicit stop marker; if ffmpeg already died the helper still replies
     # with a failed FinalStatus, so try to read it in either case.

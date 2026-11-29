@@ -1,6 +1,6 @@
 # VAAPI Recorder for Geometry Dash on Wine — Implementation Plan
 
-Status: **Phase 6 implemented; protocol v6 adds optional FMOD audio and v0.7.6 ships it**. Helper, IPC, Wine launch, capture hooks, settings, and UX feedback are coded. The level-menu REC button, restart-and-record/stop shortcut, death/respawn discard, bounded frame queue, RAM buffering, stereo FLAC muxing, odd-dimension normalization, and decoded-frame `clap` crop metadata are implemented. The v0.7.5 revert was corrected in v0.7.6: `clap` cannot change the coded height Nautilus reports, but it does make FFmpeg/VLC hide the two padded rows. AMD VAAPI still pads 1080p to `1920x1082` on this stack; restart GD to confirm the restored build in-game.
+Status: **Phase 6 implemented; protocol v7 adds level-exit abort and optional FMOD audio**. Helper, IPC, Wine launch, capture hooks, settings, and UX feedback are coded. The level-menu REC button, restart-and-record/stop shortcut, death/respawn discard, bounded frame queue, RAM buffering, stereo FLAC muxing, odd-dimension normalization, and decoded-frame `clap` crop metadata are implemented. The v0.7.5 revert was corrected in v0.7.6: `clap` cannot change the coded height Nautilus reports, but it does make FFmpeg/VLC hide the two padded rows. AMD VAAPI still pads 1080p to `1920x1082` on this stack; restart GD to confirm the restored build in-game.
 
 ## 1. Goal
 
@@ -44,7 +44,7 @@ H.264 and H.265 worked during prototyping but are intentionally no longer expose
 4. **Resolution:** match `CCEGLView::getFrameSize()` by default; manual width/height remain available when disabled.
 5. **Files:** never overwrite; helper plans `_2`, `_3`, … in the handshake ack and reports the actually stored path in `FinalStatus`.
 6. **UX:** in-game start/finalization notices, final filename, and error popups. The helper/ffmpeg result is returned over the socket, so the Windows mod never needs to read Unix paths directly.
-7. **Transport:** loopback TCP, 72-byte v6 handshake (including audio rate/channels), 12-byte typed frame headers, discard control, explicit stop marker, structured final status with the stored path. Video and PCM bytes are buffered in `/dev/shm`, not in the output directory.
+7. **Transport:** loopback TCP, 72-byte v7 handshake (including audio rate/channels), 12-byte typed frame headers, attempt-discard control, session-abort control, explicit stop marker, structured final status with the stored path. Video and PCM bytes are buffered in `/dev/shm`, not in the output directory.
 8. **Attempt handling:** a death/respawn (or another restart) sends a discard control to the helper. The helper kills ffmpeg, clears the RAM buffer, picks a free path again, restarts ffmpeg, and sends a fresh ack. The TCP session stays open, so the recording continues into the next attempt.
 9. **Entry points:** a small top-left `LevelInfoLayer` **REC** button arms a pending start and invokes vanilla play; the keybind resets `PlayLayer` to the beginning and starts recording, or stops/finalizes when a recording is already active. The pending start is consumed by `onEnterTransitionDidFinish()` with a `GJBaseGameLayer::update()` fallback.
 10. **Frame queue:** capture reserves a slot from a bounded ring and publishes it without waiting on TCP. If every slot is owned by the worker, a cheap duplicate marker is queued and the worker re-sends its latest frame, preserving fixed-rate video timing without stalling the game thread.
@@ -81,7 +81,7 @@ native ELF helper (same Flatpak sandbox)
 
 The helper is spawned per recording session and exits after finalizing the file. An idle timeout cleans up orphans.
 
-## 5. Wire protocol (v6)
+## 5. Wire protocol (v7)
 
 All integers little-endian.
 
@@ -131,6 +131,7 @@ All integers little-endian.
 | 5 | Bounded frame queue / duplicate-frame handoff | Done; in-game performance confirmation pending |
 | 5b | `/dev/shm` RAM buffering | Done; helper protocol and storage-copy tests pass |
 | 6 | FMOD master DSP audio capture, v6 typed frames, FLAC mux | Done; helper audio/discard tests pass; in-game A/V sync confirmation pending |
+| 7 | Session abort on level exit, no video/status published | Done; protocol/abort self-test passes; in-game exit check pending |
 | 6a | Force-TPS real-time substeps and PCM overflow fix | Done; fixes preview slowdown and skipped/faster recorded audio; in-game confirmation pending |
 | 6b | Lossless FLAC audio instead of AAC | Done; MP4 mux verified in Bottles with `codec_name=flac` |
 

@@ -45,6 +45,8 @@ public:
     bool sendAudio(uint8_t const* data, size_t size, uint32_t index, std::string& error);
     /// Discards frames already sent, keeps the session open, and reads the new output ack.
     bool discardAttempt(std::string& error);
+    /// Discards the whole session; the helper exits without writing a video.
+    bool abort(std::string& error);
     /// Sends the explicit stop marker and waits for the helper's final status.
     bool finish(protocol::FinalStatus& status, std::string& error);
     void close();

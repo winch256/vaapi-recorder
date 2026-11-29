@@ -218,6 +218,24 @@ bool IpcClient::discardAttempt(std::string& error) {
     return true;
 }
 
+bool IpcClient::abort(std::string& error) {
+    if (m_socket == INVALID_SOCKET) {
+        error = "IPC socket is closed";
+        return false;
+    }
+
+    FrameHeader control{};
+    control.index = kAbortFrameIndex;
+    control.type = static_cast<uint32_t>(MessageType::Video);
+    if (!sendAll(m_socket, reinterpret_cast<uint8_t const*>(&control), sizeof(control))) {
+        error = "failed to request recording discard";
+        close();
+        return false;
+    }
+    geode::log::debug("Requested helper discard; no video will be published");
+    return true;
+}
+
 bool IpcClient::finish(FinalStatus& status, std::string& error) {
     if (m_socket == INVALID_SOCKET) {
         error = "IPC socket is closed";

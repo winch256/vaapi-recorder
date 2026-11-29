@@ -242,12 +242,18 @@ void startRecording() {
     notify("Recording started.", geode::NotificationIcon::Success);
 }
 
-void stopRecording() {
+void stopRecording(bool discard = false) {
     if (!Recorder::get().isRecording()) return;
-    Recorder::get().stop();
+    if (discard) {
+        Recorder::get().cancel();
+    } else {
+        Recorder::get().stop();
+    }
     restoreWinSize();
     g_sizeApplied = false;
-    notify("Stopping recording; finalizing AV1 video...", geode::NotificationIcon::Info);
+    notify(discard ? "Recording cancelled; footage discarded."
+                   : "Stopping recording; finalizing AV1 video...",
+           geode::NotificationIcon::Info);
 }
 
 void consumePendingRecord() {
@@ -423,7 +429,8 @@ class $modify(PlayLayerHook, PlayLayer) {
     void onQuit() {
         g_pendingRecord = false;
         g_diedWhileRecording = false;
-        stopRecording();
+        // Leaving the level throws away the attempt: no MP4, no status file.
+        ::stopRecording(true);
         PlayLayer::onQuit();
     }
 

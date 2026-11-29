@@ -1,4 +1,4 @@
-# Runtime Architecture (v6)
+# Runtime Architecture (v7)
 
 ## Process boundaries
 
@@ -10,7 +10,7 @@
 │  │ Geode + wing.vaapi-recorder       │          │ vaapi-recorder-helper (native ELF)   │  │
 │  │                                   │  spawn   │                                      │  │
 │  │ button/keybind → start()          ├─────────►│ bind 127.0.0.1:27183                 │  │
-│  │   → v6 handshake + output path    │   TCP    │ plan free output path                │  │
+│  │   → v7 handshake + output path    │   TCP    │ plan free output path                │  │
 │  │   ← Ack with planned path         │◄─────────┤ create RAM video/audio/log files     │  │
 │  │ FMOD master DSP → PCM ring        ├─────────►│ f32le chunks → RAM PCM file          │  │
 │  │ FBO capture + glReadPixels        ├─────────►│ RGBA frames → ffmpeg stdin           │  │
@@ -62,7 +62,7 @@ When `force-tps` is enabled, `CCScheduler::update` consumes real elapsed time in
 
 ## Direct encoding settings
 
-The settings menu passes these values to the helper in the v6 handshake and on the command line:
+The settings menu passes these values to the helper in the v7 handshake and on the command line:
 
 | Setting | ffmpeg/VAAPI option | Default | Range/values |
 |---|---|---:|---|
@@ -71,7 +71,7 @@ The settings menu passes these values to the helper in the v6 handshake and on t
 | B-frame Depth | `-b_depth` | 1 | 1-4 |
 | Keyframe Interval | `-g` | 120 frames (2 s at 60 fps) | 0.5-10 seconds, converted by Output FPS |
 | Tile Layout | `-tiles` + internal `-tile_groups 1` | Auto | Auto, 2x1, 2x2, 4x2 |
-| Record Game Audio | v6 handshake rate/channels, `-c:a flac -sample_fmt s32` | On | stereo PCM from FMOD master mix |
+| Record Game Audio | v7 handshake rate/channels, `-c:a flac -sample_fmt s32` | On | stereo PCM from FMOD master mix |
 
 Rate control stays fixed at CQP. `0` is not exposed for `-global_quality` because ffmpeg treats it as unset. `-low_power` is deliberately excluded: Mesa reports no usable AV1 entrypoint for it on RDNA3 here. Other AV1 VAAPI options are intentionally not in the UI because they are low-level, ineffective in CQP, or need a different rate-control design.
 
@@ -91,5 +91,6 @@ Rate control stays fixed at CQP. `0` is not exposed for `-global_quality` becaus
 ## Extension points
 
 * **Performance:** the bounded frame queue and `/dev/shm` video/audio buffering are in place; PBO-backed async readback is the next frame-capture optimization.
-* **Audio:** v6 captures the final FMOD mix with a pass-through DSP and muxes 32-bit FLAC in the helper; source-track separation is out of scope.
+* **Audio:** v7 captures the final FMOD mix with a pass-through DSP and muxes 32-bit FLAC in the helper; source-track separation is out of scope.
+* **Session abort:** leaving a level sends `kAbortFrameIndex`; the helper kills ffmpeg, deletes the `/dev/shm` buffers and exits without publishing a video or status file. This is distinct from the respawn discard, which restarts ffmpeg inside the same session.
 * **Other codecs:** would require reintroducing codec selection and protocol validation; intentionally out of scope for this prototype.

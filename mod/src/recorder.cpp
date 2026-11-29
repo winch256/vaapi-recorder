@@ -296,6 +296,7 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
         error = "Recording is already active.";
         return false;
     }
+    m_abortRequested.store(false, std::memory_order_release);
 
     auto session = std::make_shared<Session>();
     session->settings = std::move(settings);
@@ -370,9 +371,7 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
     return true;
 }
 
-void Recorder::stop() {
-    if (!m_recording.exchange(false)) return;
-
+void Recorder::teardown() {
     // Stop new PCM from entering the session's queue, but leave already
     // buffered samples for the worker to pair with the final video frames.
     AudioCapture::get().stop();
@@ -391,8 +390,24 @@ void Recorder::stop() {
     m_newProjectionDelegate = nullptr;
     m_oldProjectionDelegate = nullptr;
     director->setProjection(cocos2d::kCCDirectorProjection2D);
+}
 
+void Recorder::stop() {
+    if (!m_recording.exchange(false)) return;
+    teardown();
     geode::log::info("Recording stopped; helper is finalizing the file.");
+}
+
+void Recorder::cancel() {
+    // Set the flag before clearing m_recording: the worker exits its loop as
+    // soon as it sees m_recording false, and must already know to discard.
+    m_abortRequested.store(true, std::memory_order_release);
+    if (!m_recording.exchange(false, std::memory_order_acq_rel)) {
+        m_abortRequested.store(false, std::memory_order_release);
+        return;
+    }
+    teardown();
+    geode::log::info("Recording cancelled; helper will discard the footage.");
 }
 
 void Recorder::discardFrames() {
@@ -474,11 +489,22 @@ void Recorder::worker(std::shared_ptr<Session> session) {
         }
     };
 
+    auto finishSession = [this, session, finalizeAndReport](uint32_t sent) {
+        if (m_abortRequested.exchange(false, std::memory_order_acq_rel)) {
+            std::string abortError;
+            if (!session->ipc.abort(abortError)) {
+                geode::log::warn("Could not request helper discard: {}", abortError);
+            }
+        } else {
+            finalizeAndReport();
+        }
+        session->ipc.close();
+        logFrameStats(*session, sent);
+    };
+
     if (!m_recording.load() || !isCurrent()) {
         session->queue.stop();
-        finalizeAndReport();
-        session->ipc.close();
-        logFrameStats(*session, 0);
+        finishSession(0);
         return;
     }
 
@@ -561,9 +587,7 @@ void Recorder::worker(std::shared_ptr<Session> session) {
         }
     }
 
-    finalizeAndReport();
-    session->ipc.close();
-    logFrameStats(*session, index);
+    finishSession(index);
 }
 
 } // namespace vaapi_recorder

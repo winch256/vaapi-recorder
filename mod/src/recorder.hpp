@@ -100,7 +100,10 @@ public:
     ~Recorder();
 
     bool start(RecorderSettings settings, std::string& error);
+    /// Finalizes and publishes the video.
     void stop();
+    /// Ends the session and makes the helper discard all footage.
+    void cancel();
     bool isRecording() const { return m_recording.load(std::memory_order_acquire); }
     /// Discards frames already queued but keeps recording for the next attempt.
     void discardFrames();
@@ -112,6 +115,7 @@ private:
     struct Session;
 
     void worker(std::shared_ptr<Session> session);
+    void teardown();
     void reportError(std::string const& error);
     void reportCompletion(bool ok, std::string message, std::string path);
     void logFrameStats(Session const& session, uint32_t sent) const;
@@ -120,6 +124,7 @@ private:
     std::shared_ptr<Session> m_session;
     std::atomic<Session*> m_currentSession{nullptr};
     std::atomic<bool> m_recording{false};
+    std::atomic<bool> m_abortRequested{false};
     std::function<void(std::string)> m_errorCallback;
     CompletionCallback m_completionCallback;
     cocos2d::CCDirectorDelegate* m_oldProjectionDelegate = nullptr;

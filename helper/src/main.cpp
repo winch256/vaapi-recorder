@@ -121,7 +121,7 @@ bool parseArgs(int argc, char** argv, Options& out) {
                 "  b-depth:        1-4\n"
                 "  gop:            1-10000 keyframe interval in frames\n"
                 "  tiles:          optional CxR, e.g. 2x2; 0x0 or omitted = auto\n"
-                "  audio:          f32le rate/channels arrive in the v6 handshake\n");
+                "  audio:          f32le rate/channels arrive in the v7 handshake\n");
             std::exit(0);
         } else {
             logLine("warn", "unknown argument: " + key);
@@ -1177,6 +1177,17 @@ int run(const Options& opt) {
                 return 1;
             }
             continue;
+        }
+
+        if (control && header.index == kAbortFrameIndex) {
+            // Leaving a level discards the whole session: kill ffmpeg, drop
+            // the RAM buffers and exit without publishing a file or status.
+            logLine("info", "recording aborted; discarding buffered footage");
+            stopEncoder(encoder, true);
+            closePcmFile(audioFile);
+            clearRamAttempt(ram);
+            ::close(client);
+            return 0;
         }
 
         if (control && header.index == kFinalFrameIndex) break; // explicit stop
