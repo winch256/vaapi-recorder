@@ -51,7 +51,8 @@ private:
     uint32_t m_capacity = 0;
     std::atomic<uint64_t> m_head{0};          // producer: next frame to write
     std::atomic<uint64_t> m_tail{0};          // consumer: next frame to read
-    std::atomic<uint64_t> m_clearRequest{0};  // producer increments
+    std::atomic<uint64_t> m_clearTarget{0};   // producer snapshots m_head here
+    std::atomic<uint64_t> m_clearRequest{0};  // producer increments after target
     std::atomic<uint64_t> m_clearApplied{0};  // consumer acknowledges
     std::atomic<uint64_t> m_dropped{0};
     std::atomic<uint64_t> m_peak{0};

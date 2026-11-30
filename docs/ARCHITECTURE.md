@@ -36,7 +36,7 @@
 ## Capture path (adapted from EclipseMenu)
 
 1. `start()` allocates a bounded ring of `Frame Queue Depth` RGBA buffers (default 3) plus an FBO with an RGBA8 texture.
-2. If **Record Game Audio** is enabled, `AudioCapture` attaches a pass-through custom DSP to FMOD's master channel group. It copies audio unchanged to the speakers and publishes the final stereo mix into a 16-second lock-free `AudioQueue` ring without allocating or blocking on the audio thread.
+2. If **Record Game Audio** is enabled, `AudioCapture` attaches a pass-through custom DSP to FMOD's master channel group. It copies audio unchanged to the speakers and publishes the final stereo mix into a 16-second lock-free `AudioQueue` ring without allocating or blocking on the audio thread. The audio worker stays gated until the first real video frame is published; at that point the ring is cleared at the producer's current head, so startup pre-roll is discarded and sample 0 matches video frame 0.
 3. A `CCDirectorDelegate` replaces `updateProjection()` so the FBO render uses an inverted-Y orthographic projection; combined with `glReadPixels`' bottom-up rows, the video ends up upright.
 4. On each output frame tick (`GJBaseGameLayer::update`):
    * reserve a free ring slot (never wait for the IPC worker),
@@ -44,7 +44,7 @@
    * `glReadPixels(..., GL_RGBA, GL_UNSIGNED_BYTE, slot)`,
    * publish the slot.
 5. If every slot is still owned by the worker, the producer queues a tiny duplicate marker instead of capturing; the worker re-sends its latest frame from a dedicated swapped buffer with the next index. That buffer lets the worker release the ring slot immediately, so depth 1 still captures new frames whenever the worker catches up. Discards invalidate queued frames and the remembered frame with a generation counter.
-6. The video and audio workers own separate sockets; no ffmpeg code runs in the game process. PCM is streamed continuously with a monotonic sample index instead of being paced by video frame index, so stalls cannot cause silence padding or dropped samples. The helper writes each contiguous chunk to `/dev/shm` and muxes by sample timing without `-shortest`. Geode logs a final `Frame handoff: sent ...` line with frame and audio counters.
+6. The video and audio workers own separate sockets; no ffmpeg code runs in the game process. PCM is streamed continuously with a monotonic sample index instead of being paced by video frame index, so stalls cannot cause silence padding or dropped samples after capture begins. The helper writes each contiguous chunk to `/dev/shm` and muxes by sample timing without `-shortest`. Geode logs a final `Frame handoff: sent ...` line with frame and audio counters.
 7. `LevelInfoLayer`'s small top-left **REC** button sets a pending flag then calls vanilla `onPlay()`. `PlayLayer::onEnterTransitionDidFinish()` consumes it and calls `startRecording()`, with a `GJBaseGameLayer::update()` fallback in case the scene hook runs before `PlayLayer::get()` is set. The keybind instead resets `PlayLayer` to the start then records; pressing it again stops and finalizes the session.
 8. `destroyPlayer()`/`loadFromCheckpoint()` mark a death; the following `resetLevel()` resets capture timers, requests a PCM ring clear, and asks both workers to discard the failed attempt. A shared generation is sent in the video reset payload and in the audio reset marker; the helper drops stale samples, clears its RAM buffers, restarts ffmpeg, and resumes frame/sample index 0.
 9. On stop, the video worker drains published frames and sends the final-frame marker while the audio worker drains the DSP tail and sends the audio final marker. The helper waits for both, finishes video encoding, muxes FLAC in `/dev/shm`, copies the MP4 to storage, then returns the actual final path for the in-game notice.
@@ -58,7 +58,7 @@ When `force-tps` is enabled, `CCScheduler::update` consumes real elapsed time in
 * **Game/main thread:** hooks, FBO render, `glReadPixels`, reserving/publishing ring slots. Never touches a socket and never waits on the worker.
 * **FMOD audio thread:** calls the pass-through DSP, copies interleaved stereo PCM into the session's lock-free `AudioQueue`, and never allocates or waits on IPC.
 * **Video worker:** one detached thread owns the Winsock2 video socket and frame queue. It sends real or duplicate video frames, handles discard controls/acks, then waits for final status.
-* **Audio worker:** a second detached thread owns the dedicated PCM socket and scratch buffer. It drains the ring continuously, sends sample-indexed chunks, applies generation resets, then drains the DSP tail and sends the audio final marker. A shared-pointer session keeps buffers alive until both workers finish.
+* **Audio worker:** a second detached thread owns the dedicated PCM socket and scratch buffer. It waits for the first-frame gate, then drains the ring continuously, sends sample-indexed chunks, applies generation resets, and finally drains the DSP tail and sends the audio final marker. A shared-pointer session keeps buffers alive until both workers finish.
 * **Helper process:** one thread reads the video socket, another reads the PCM socket; ffmpeg video encoding runs as a child reading one pipe, then a short second ffmpeg process muxes the RAM video and PCM in RAM.
 
 ## Direct encoding settings

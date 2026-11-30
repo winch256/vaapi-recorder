@@ -50,6 +50,10 @@ struct Recorder::Session {
     std::atomic<bool> audioDiscardRequested{false};
     std::atomic<bool> audioAbortRequested{false};
     std::atomic<bool> audioDone{false};
+    // PCM before the first video frame is helper startup pre-roll, not part
+    // of the take. The audio worker waits for this gate, then clears the ring
+    // at the producer's current head so sample 0 matches video frame 0.
+    std::atomic<bool> audioGateOpen{false};
     std::vector<float> audioScratch; // audio worker-owned
 };
 
@@ -485,6 +489,15 @@ void Recorder::captureFrame(cocos2d::CCNode* node) {
         m_renderTexture->capture(node, session->queue.data(slot), session->queue.size());
     }
     session->queue.publish(slot, generation);
+
+    // Align PCM to the first real frame. Helper startup and the loopback
+    // handshake can produce a few hundred ms of audio before any picture
+    // exists; sending it would make the muxed audio trail the video.
+    if (!session->audioGateOpen.exchange(true, std::memory_order_acq_rel)) {
+        session->audio.clear();
+        geode::log::debug("Audio aligned to frame 0 at sample {}",
+                          session->audio.producedFrames());
+    }
     session->captured.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -545,6 +558,12 @@ void Recorder::audioWorker(std::shared_ptr<Session> session) {
 
     while (m_recording.load(std::memory_order_acquire)) {
         if (session->audioAbortRequested.load(std::memory_order_acquire)) break;
+        if (!session->audioGateOpen.load(std::memory_order_acquire)) {
+            // Nothing has been captured yet, so any PCM in the ring is
+            // pre-roll. Do not publish it before video frame 0 exists.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
         if (session->resetGeneration.load(std::memory_order_acquire) != generation) {
             if (!applyReset()) break;
         }
@@ -562,6 +581,11 @@ void Recorder::audioWorker(std::shared_ptr<Session> session) {
     } else {
         // The DSP has been stopped by teardown(); drain whatever it already
         // published, then tell the helper that the audio tail is complete.
+        if (!session->audioGateOpen.load(std::memory_order_acquire)) {
+            // A stop before the first frame produced no video; discard the
+            // startup pre-roll instead of muxing audio with no picture.
+            session->audio.clear();
+        }
         for (;;) {
             const uint32_t got = session->audio.read(session->audioScratch.data(), kChunkFrames);
             if (got == 0) break;

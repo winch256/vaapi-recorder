@@ -52,7 +52,7 @@ Use the small **REC** button at the top-left of a level's info screen to start p
 * Capture uses a small frame queue (default 3). If the encoder falls behind and the queue fills, the recorder sends duplicate frames to keep video timing rather than freezing gameplay.
 * **Force High TPS** uses fixed 240 Hz substeps that consume real elapsed time, so the preview and audio stay at normal speed instead of the preview slowing down.
 * **Record Game Audio** is on by default. It captures the final FMOD master mix as stereo float PCM and muxes it into lossless 32-bit FLAC; disable it for video-only recordings.
-* Audio is the clock: PCM has its own socket and monotonic sample index. Video frames are duplicated by the bounded frame queue when encoding falls behind, but PCM is never paced by frame index, padded with silence, or resampled.
+* Audio is the clock: PCM has its own socket and monotonic sample index. Video frames are duplicated by the bounded frame queue when encoding falls behind, but PCM is never paced by frame index, padded with silence, or resampled. The mod drops only the helper-startup pre-roll before the first captured frame, so sample 0 lines up with video frame 0.
 * Video IPC uses `ipc-port` (27183 by default); PCM uses the adjacent port (27184). Only one port setting needs adjustment.
 * The helper encodes video and buffers audio in `/dev/shm`, then copies the finalized MP4 to storage only after ffmpeg succeeds; discarded or failed attempts leave no partial video.
 * FLAC stays inside the existing `.mp4` output; ffmpeg and VLC support it, but some older players expect AAC in MP4.

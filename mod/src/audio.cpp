@@ -76,6 +76,7 @@ bool AudioQueue::reset(uint32_t sampleRate, uint32_t channels, std::string& erro
     m_capacity = static_cast<uint32_t>(capacity);
     m_head.store(0, std::memory_order_release);
     m_tail.store(0, std::memory_order_release);
+    m_clearTarget.store(0, std::memory_order_release);
     m_clearRequest.store(0, std::memory_order_release);
     m_clearApplied.store(0, std::memory_order_release);
     m_dropped.store(0, std::memory_order_release);
@@ -84,9 +85,11 @@ bool AudioQueue::reset(uint32_t sampleRate, uint32_t channels, std::string& erro
 }
 
 void AudioQueue::clear() {
-    // Only the consumer writes m_tail. Publishing a request here keeps the
-    // ring single-producer/single-consumer even when a death happens on the
-    // game thread while the audio worker is mid-read.
+    // Snapshot the producer position now. Only the consumer moves m_tail, but
+    // the producer owns m_head, so this marks the exact sample where a new
+    // attempt begins without discarding audio published after the clear.
+    m_clearTarget.store(m_head.load(std::memory_order_relaxed),
+                        std::memory_order_relaxed);
     m_clearRequest.fetch_add(1, std::memory_order_release);
 }
 
@@ -127,9 +130,11 @@ uint32_t AudioQueue::read(float* out, uint32_t frames) {
 
     const uint64_t requestedClear = m_clearRequest.load(std::memory_order_acquire);
     if (requestedClear != m_clearApplied.load(std::memory_order_relaxed)) {
-        // Drop everything published so far. The DSP keeps advancing m_head,
-        // so new samples after this point are naturally numbered from here.
-        m_tail.store(m_head.load(std::memory_order_acquire), std::memory_order_release);
+        // Drop only what was published before the clear was requested. Using
+        // the producer's snapshot keeps samples that arrived after the first
+        // video frame (or after a respawn) instead of losing a few ms here.
+        m_tail.store(m_clearTarget.load(std::memory_order_relaxed),
+                     std::memory_order_release);
         m_clearApplied.store(requestedClear, std::memory_order_release);
     }
 
