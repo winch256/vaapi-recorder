@@ -93,7 +93,7 @@ Expected: no leftover `vaapi-recorder-*` files after the helper exits. While an 
 
 ### Resolution regression check
 
-* With Match Game Resolution enabled, a 1920x1080 game window must log `Recording at game resolution 1920x1080`. Wine sometimes reports an odd framebuffer height; the mod rounds odd dimensions down instead of up to 1082.
+* A 1920x1080 game window must log `Recording at game resolution 1920x1080`. Wine sometimes reports an odd framebuffer height; the mod rounds odd dimensions down instead of up to 1082.
 * AMD VAAPI AV1 on this stack codes a requested 1920x1080 frame as 1920x1082. GStreamer/Nautilus report the coded AV1 height, so `1920 x 1082` in GNOME Files is expected and is not changed by MP4 `clap` metadata or by rewriting `render_size` in the AV1 bitstream.
 * The helper probes one decoded frame and writes a `clap` atom with `crop_bottom=2`. FFmpeg/VLC honor that crop, so playback shows `1920x1080` without the two padded black rows. Both expectations should hold at once:
 
@@ -146,7 +146,7 @@ With GD running in the bottle, start a recording and check:
 * Switch **Automatic Stop** to **Fixed delay** and confirm the old behavior: recording stops after `endscreen-seconds` even while music is still playing.
 * Play music/effects while recording; confirm the final MP4 has audible stereo audio in sync after a reset. There must be no constant offset from helper startup: the first sound in the file belongs to the first captured frame, not to the menu/startup delay. Disable **Record Game Audio** and confirm the next file has no audio stream.
 * Repeat with **Force High TPS** enabled. The on-screen preview must move at normal speed, the Geode final `Frame handoff` line must show `dropped 0` for audio under a normal load, and the final audio must not skip or run ahead of the video. Toggle the setting off and compare duration/sync.
-* Verify aspect ratio at the game's native frame size and with `Match Game Resolution` disabled.
+* Verify aspect ratio at the game's native frame size.
 * Record the same level twice and confirm `<level>_<id>_2.mp4` is created.
 * If ffmpeg fails, confirm an in-game error notification includes a reason and the `.ffmpeg.log` path.
 * Play a level with shader effects while recording; confirm the on-screen preview stays upright and playable, while the final video is also upright.

@@ -12,7 +12,6 @@
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/ShaderLayer.hpp>
 #include <Geode/ui/Notification.hpp>
-#include <Geode/utils/cocos.hpp>
 #include <Geode/utils/general.hpp>
 
 #include <Geode/cocos/platform/CCEGLView.h>
@@ -91,12 +90,6 @@ uint32_t evenDimension(float value) {
     return static_cast<uint32_t>(rounded);
 }
 
-cocos2d::CCSize g_oldDesignResolution;
-cocos2d::CCSize g_newDesignResolution;
-cocos2d::CCSize g_oldScale;
-cocos2d::CCSize g_newScale;
-bool g_sizeApplied = false;
-
 bool g_levelDone = false;
 bool g_popupShown = false;
 bool g_capturing = false;
@@ -139,37 +132,6 @@ bool isBackgroundMusicPlaying() {
     return playing;
 }
 
-void applyWinSize() {
-    if (!g_sizeApplied || g_newDesignResolution.width <= 0 || g_newDesignResolution.height <= 0) return;
-    auto view = cocos2d::CCEGLView::sharedOpenGLView();
-    cocos2d::CCDirector::sharedDirector()->m_obWinSizeInPoints = g_newDesignResolution;
-    view->setDesignResolutionSize(g_newDesignResolution.width, g_newDesignResolution.height,
-                                  kResolutionExactFit);
-    view->m_fScaleX = g_newScale.width;
-    view->m_fScaleY = g_newScale.height;
-}
-
-void restoreWinSize() {
-    if (!g_sizeApplied || g_oldDesignResolution.width <= 0 || g_oldDesignResolution.height <= 0) return;
-    auto view = cocos2d::CCEGLView::sharedOpenGLView();
-    cocos2d::CCDirector::sharedDirector()->m_obWinSizeInPoints = g_oldDesignResolution;
-    view->setDesignResolutionSize(g_oldDesignResolution.width, g_oldDesignResolution.height,
-                                  kResolutionExactFit);
-    view->m_fScaleX = g_oldScale.width;
-    view->m_fScaleY = g_oldScale.height;
-}
-
-void fixUIObjects() {
-    auto playLayer = PlayLayer::get();
-    if (!playLayer) return;
-    for (auto* object : geode::cocos::CCArrayExt<GameObject*>(playLayer->m_objects)) {
-        auto it = playLayer->m_uiObjectPositions.find(object->m_uniqueID);
-        if (it == playLayer->m_uiObjectPositions.end()) continue;
-        object->setStartPos(it->second);
-    }
-    playLayer->positionUIObjects();
-}
-
 void resetCaptureTiming() {
     g_levelDone = false;
     g_popupShown = false;
@@ -195,33 +157,15 @@ void startRecording() {
     g_diedWhileRecording = false;
     g_autoStopOnMusic = stringSetting("auto-stop-mode") == "Delay + music end";
 
-    auto* view = cocos2d::CCEGLView::sharedOpenGLView();
-
     RecorderSettings settings;
-    if (boolSetting("use-game-resolution")) {
-        // Capture at the game's real framebuffer size. The old fixed output
-        // sizes cropped or letterboxed whenever they did not match it.
-        auto frame = view->getFrameSize();
-        settings.width = evenDimension(frame.width);
-        settings.height = evenDimension(frame.height);
-        g_sizeApplied = false;
-        geode::log::info("Recording at game resolution {}x{}", settings.width, settings.height);
-    } else {
-        // Manual sizes go through the same even-dimension normalizer so an
-        // accidental odd value cannot turn a 1080p recording into 1082p.
-        settings.width = evenDimension(static_cast<float>(std::clamp<int64_t>(intSetting("width"), 320, 3840)));
-        settings.height = evenDimension(static_cast<float>(std::clamp<int64_t>(intSetting("height"), 240, 2160)));
-        g_oldDesignResolution = view->getDesignResolutionSize();
-        float aspectRatio = static_cast<float>(settings.width) / static_cast<float>(settings.height);
-        g_newDesignResolution = cocos2d::CCSize(roundf(320.f * aspectRatio), 320.f);
-        g_oldScale = cocos2d::CCSize(view->m_fScaleX, view->m_fScaleY);
-        float retinaRatio = geode::utils::getDisplayFactor();
-        g_newScale = cocos2d::CCSize(
-            settings.width / g_newDesignResolution.width / retinaRatio,
-            settings.height / g_newDesignResolution.height / retinaRatio
-        );
-        g_sizeApplied = (g_oldDesignResolution != g_newDesignResolution);
-    }
+    // Always capture the game's real framebuffer so the video matches what the
+    // player sees. Resizing the design resolution for a manual output size
+    // cropped or letterboxed the preview and complicated UI placement.
+    auto frame = cocos2d::CCEGLView::sharedOpenGLView()->getFrameSize();
+    settings.width = evenDimension(frame.width);
+    settings.height = evenDimension(frame.height);
+    geode::log::info("Recording at game resolution {}x{}", settings.width, settings.height);
+
     settings.fps = static_cast<uint32_t>(std::clamp<int64_t>(intSetting("fps"), 1, 120));
     settings.codec = static_cast<uint32_t>(protocol::Codec::AV1);
     settings.quality = static_cast<uint32_t>(std::clamp<int64_t>(intSetting("global-quality"), 1, 51));
@@ -265,15 +209,10 @@ void startRecording() {
 
     std::string error;
     if (!Recorder::get().start(settings, error)) {
-        g_sizeApplied = false;
         notify("Recorder failed: " + error, geode::NotificationIcon::Error);
         return;
     }
 
-    if (g_sizeApplied) {
-        applyWinSize();
-        fixUIObjects();
-    }
     notify("Recording started.", geode::NotificationIcon::Success);
 }
 
@@ -284,8 +223,6 @@ void stopRecording(bool discard = false) {
     } else {
         Recorder::get().stop();
     }
-    restoreWinSize();
-    g_sizeApplied = false;
     notify(discard ? "Recording cancelled; footage discarded."
                    : "Stopping recording; finalizing AV1 video...",
            geode::NotificationIcon::Info);
@@ -391,7 +328,6 @@ class $modify(SchedulerHook, cocos2d::CCScheduler) {
         // recorded video) to a quarter speed while FMOD audio stayed in real
         // time. Instead, consume the real elapsed time in fixed 240 Hz
         // substeps, which raises simulation precision without slowing play.
-        applyWinSize();
         if (dt > 0.f) g_tpsAccumulator += static_cast<double>(dt);
 
         int ticks = 0;
@@ -405,7 +341,6 @@ class $modify(SchedulerHook, cocos2d::CCScheduler) {
             // the excess keeps the preview responsive.
             g_tpsAccumulator = std::fmod(g_tpsAccumulator, static_cast<double>(kForcedTick));
         }
-        restoreWinSize();
     }
 };
 

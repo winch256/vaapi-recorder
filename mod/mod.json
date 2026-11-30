@@ -5,7 +5,7 @@
   },
   "id": "wing.vaapi-recorder",
   "name": "VAAPI Recorder",
-  "version": "v0.9.0",
+  "version": "v0.9.1",
   "developer": "wing",
   "description": "Records Geometry Dash on Wine with a native AV1 VAAPI helper and optional FMOD audio capture.",
   "tags": ["utility", "performance"],
@@ -21,34 +21,12 @@
       "type": "title",
       "name": "Recording"
     },
-    "use-game-resolution": {
-      "type": "bool",
-      "name": "Match Game Resolution",
-      "description": "Recommended. Records at the game's actual frame size so the video is never cropped or letterboxed.",
-      "default": true
-    },
     "fps": {
       "type": "int",
       "name": "Output FPS",
       "default": 60,
       "min": 1,
       "max": 120
-    },
-    "width": {
-      "type": "int",
-      "name": "Output Width (manual)",
-      "description": "Used only when Match Game Resolution is disabled.",
-      "default": 1280,
-      "min": 320,
-      "max": 3840
-    },
-    "height": {
-      "type": "int",
-      "name": "Output Height (manual)",
-      "description": "Used only when Match Game Resolution is disabled.",
-      "default": 720,
-      "min": 240,
-      "max": 2160
     },
     "endscreen-seconds": {
       "type": "float",

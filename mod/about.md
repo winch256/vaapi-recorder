@@ -8,7 +8,7 @@ Use the small **REC** button at the top-left of a level's info screen to launch 
 
 ## Settings highlights
 
-* **Match Game Resolution** (on by default): records at the real framebuffer size.
+* **Output resolution**: always matches the game's real framebuffer size; there is no manual override.
 * **Record Game Audio** (on by default): captures the final FMOD mix as stereo float PCM and muxes it into lossless 32-bit FLAC.
 * **CQP Quality (-global_quality)**: constant quality from 1-51; lower means higher quality.
 * **Async Depth (-async_depth)**: encoder parallelism from 1-64.
@@ -28,6 +28,6 @@ Use the small **REC** button at the top-left of a level's info screen to launch 
 * Audio is captured from the final FMOD master mix, so it includes the game's music and sound effects but not external voice chat or system audio.
 * FLAC is stored inside the MP4 container; ffmpeg and VLC handle it, but some older players may not recognize FLAC-in-MP4.
 * Windows/Wine builds only.
-* Output resolution follows the game window by default; a manual fixed resolution is available in settings.
+* Output resolution always follows the game window.
 * Repeated recordings of the same level are saved with `_2`, `_3`, … suffixes.
 * Forcing high TPS runs extra 240 Hz simulation substeps. Game speed stays real-time, but the extra work plus synchronous `glReadPixels` can reduce performance; disable **Force High TPS While Recording** if needed.

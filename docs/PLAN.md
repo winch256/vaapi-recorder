@@ -1,6 +1,6 @@
 # VAAPI Recorder for Geometry Dash on Wine — Implementation Plan
 
-Status: **Phase 8 implemented; protocol v8 makes audio authoritative**. Helper, IPC, Wine launch, capture hooks, settings, and UX feedback are coded. PCM now uses a lock-free ring, a dedicated socket with monotonic sample indices, and incremental `/dev/shm` buffering; video is no longer the audio clock. The level-menu REC button, restart-and-record/stop shortcut, death/respawn discard, session abort on level exit, bounded frame queue, RAM buffering, stereo FLAC muxing, odd-dimension normalization, decoded-frame `clap` crop metadata, and the v0.9.0 **Automatic Stop** modes remain implemented. AMD VAAPI still pads 1080p to `1920x1082`; `clap` cannot change the coded height Nautilus reports, but FFmpeg/VLC hide the two padded rows. Restart GD to confirm the v0.9.0 build in-game.
+Status: **Phase 8 implemented; protocol v8 makes audio authoritative**. Helper, IPC, Wine launch, capture hooks, settings, and UX feedback are coded. PCM now uses a lock-free ring, a dedicated socket with monotonic sample indices, and incremental `/dev/shm` buffering; video is no longer the audio clock. The level-menu REC button, restart-and-record/stop shortcut, death/respawn discard, session abort on level exit, bounded frame queue, RAM buffering, stereo FLAC muxing, odd-dimension normalization, decoded-frame `clap` crop metadata, and the v0.9.1 **Automatic Stop** modes remain implemented. AMD VAAPI still pads 1080p to `1920x1082`; `clap` cannot change the coded height Nautilus reports, but FFmpeg/VLC hide the two padded rows. Restart GD to confirm the v0.9.1 build in-game.
 
 ## 1. Goal
 
@@ -41,7 +41,7 @@ H.264 and H.265 worked during prototyping but are intentionally no longer expose
    * Keyframe Interval in seconds, converted to `-g` via Output FPS (0.5-10, default 2)
    * Tile Layout / `-tiles` (`Auto`, `2x1`, `2x2`, `4x2`); auto omits the option
    * Tile groups stay internal at 1; `-low_power` stays excluded because it has no usable entrypoint here.
-4. **Resolution:** match `CCEGLView::getFrameSize()` by default; manual width/height remain available when disabled.
+4. **Resolution:** always match `CCEGLView::getFrameSize()`; there is no manual output size.
 5. **Files:** never overwrite; helper plans `_2`, `_3`, … in the handshake ack and reports the actually stored path in `FinalStatus`.
 6. **UX:** in-game start/finalization notices, final filename, and error popups. The helper/ffmpeg result is returned over the socket, so the Windows mod never needs to read Unix paths directly.
 7. **Transport:** two loopback TCP sockets: a 72-byte v8 video handshake with output path, a 24-byte audio handshake, 12-byte video frame headers, 20-byte sample-indexed audio headers, generation-tagged discard controls, session-abort controls, final markers on both sockets, and structured final status with the stored path. Video and PCM bytes are buffered in `/dev/shm`, not in the output directory.
