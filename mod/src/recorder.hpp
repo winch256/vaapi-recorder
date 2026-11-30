@@ -115,6 +115,7 @@ private:
     struct Session;
 
     void worker(std::shared_ptr<Session> session);
+    void audioWorker(std::shared_ptr<Session> session);
     void teardown();
     void reportError(std::string const& error);
     void reportCompletion(bool ok, std::string message, std::string path);

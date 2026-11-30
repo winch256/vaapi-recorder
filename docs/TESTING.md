@@ -1,6 +1,6 @@
 # Testing Checklist
 
-Run these after each build, and again after changing protocol, capture, or encoder settings. Phases 0-6, the frame queue, `/dev/shm` buffering, and optional FMOD/FLAC audio capture are implemented.
+Run these after each build, and again after changing protocol, capture, or encoder settings. Phases 0-8, the frame queue, `/dev/shm` buffering, and audio-first FMOD/FLAC capture are implemented.
 
 ## 0. Build/test setup (host)
 
@@ -33,13 +33,14 @@ OUT="$OUTPUT_DIR/protocol-test.mp4"
 rm -f "$OUT"*
 
 flatpak run --command=sh "$BOTTLE_APP_ID" -c \
-  "'$HELPER_BIN' --port 27183 --token 123456789 --width 640 --height 360 \
-   --fps 60 --codec 2 --global-quality 20 --async-depth 4 --b-depth 1 --gop 120 \
+  "'$HELPER_BIN' --port 27183 --audio-port 27184 --token 123456789 \
+   --width 640 --height 360 --fps 60 --codec 2 --global-quality 20 \
+   --async-depth 4 --b-depth 1 --gop 120 \
    --tiles 0x0 --tile-groups 1 --output '$OUT' \
    --ffmpeg /usr/bin/ffmpeg --device /dev/dri/renderD128" \
    >/tmp/opencode/helper-test.log 2>&1 &
 
-python3 scripts/helper-selftest.py --port 27183 --token 123456789 \
+python3 scripts/helper-selftest.py --port 27183 --audio-port 27184 --token 123456789 \
   --width 640 --height 360 --fps 60 --codec 2 --global-quality 20 \
   --async-depth 4 --b-depth 1 --gop 120 --tiles 0x0 --tile-groups 1 \
   --frames 120 --audio-rate 48000 --audio-channels 2 --output "$OUT"
@@ -48,7 +49,7 @@ python3 scripts/helper-selftest.py --port 27183 --token 123456789 \
 Expected client output:
 
 ```
-audio: 48000 Hz / 2 ch
+audio: 48000 Hz / 2 ch on port 27184
 acknowledged output: .../protocol-test.mp4
 final output: .../protocol-test.mp4
 ok: True frames: 120 ffmpeg_exit: 0
@@ -63,7 +64,15 @@ ffprobe -v error -show_entries \
   -of default=nw=1 "$OUT"
 ```
 
-`codec_name=av1`, `codec_type=video`, `640x360`, `nb_frames=120`; also `codec_name=flac`, `codec_type=audio`, `sample_rate=48000`, `channels=2`. The client generates a 440 Hz sine so audio is easy to identify. The client also verifies the ack path, the final status path over TCP, and that the final file exists on storage. Add `--no-audio` for the video-only path and confirm no audio stream is present.
+`codec_name=av1`, `codec_type=video`, `640x360`, `nb_frames=120`, `duration=2.0`; also `codec_name=flac`, `codec_type=audio`, `sample_rate=48000`, `channels=2`, `duration=2.0`. The client generates a 440 Hz sine so audio is easy to identify. The client also verifies the ack path, the final status path over TCP, and that the final file exists on storage.
+
+Additional v8 cases, each with a fresh output path and helper process:
+
+* `--audio-lead`: all PCM is sent before the first video frame. It must still succeed with 96,000 samples and no `gap` in the helper log; this proves audio is not paced by frame index.
+* `--no-audio`: the helper must not open the PCM socket and the MP4 must have no audio stream.
+* `--abort`: no MP4, `.status.json`, or `.ffmpeg.log` may be created, and the helper log must say `recording aborted`.
+* Abort before the PCM client connects (e.g. video handshake followed immediately by `index=0xFFFFFFFD`): the helper must exit silently with `recording aborted before PCM client connected` and still leave no artifacts.
+* `--reset-after 30 --reset-after 60`: only the final 60 frames/48,000 samples survive, with two `discarding attempt` lines.
 
 ### RAM buffering check
 
@@ -71,7 +80,7 @@ ffprobe -v error -show_entries \
 ls /dev/shm/vaapi-recorder-* 2>/dev/null || echo 'no RAM temp files left'
 ```
 
-Expected: no leftover `vaapi-recorder-*` files after the helper exits. While an audio recording is active, `/dev/shm/vaapi-recorder-XXXXXX` (video), `.pcm`, and `.log` should exist; after video finalization a `.mux.mp4` appears briefly. No output MP4 should appear in `OUTPUT_DIR` until ffmpeg and the RAM mux both succeed.
+Expected: no leftover `vaapi-recorder-*` files after the helper exits. While an audio recording is active, `/dev/shm/vaapi-recorder-XXXXXX` (video), `.pcm`, and `.log` should exist; the PCM file grows continuously on the dedicated audio socket, and after video finalization a `.mux.mp4` appears briefly. The helper log must report `PCM buffered: N samples, stale 0, gap 0` for a normal run. No output MP4 should appear in `OUTPUT_DIR` until ffmpeg and the RAM mux both succeed.
 
 ## 3. Direct-setting and suffix checks
 
@@ -104,21 +113,21 @@ Expected: no leftover `vaapi-recorder-*` files after the helper exits. While an 
 OUT="$OUTPUT_DIR/discard-test.mp4"
 rm -f "$OUT"*
 # launch the helper as in section 2, then:
-python3 scripts/helper-selftest.py --port 27183 --token 123456789 \
+python3 scripts/helper-selftest.py --port 27183 --audio-port 27184 --token 123456789 \
   --width 640 --height 360 --fps 60 --codec 2 --global-quality 20 \
   --async-depth 4 --b-depth 1 --gop 120 --tiles 0x0 --tile-groups 1 \
   --frames 120 --audio-rate 48000 --audio-channels 2 \
   --reset-after 30 --reset-after 60 --output "$OUT"
 ```
 
-Expected client output includes `discarded 30 frames; continuing at ...` then `discarded 60 frames; continuing at ...` (using the self-test's cumulative loop counter), with final `frames: 60` — only the surviving attempt. Confirm the final `.status.json` reports `ok: true`, the helper log contains two `discarding attempt` lines, the final MP4 has one video and one audio stream matching that duration, no partial file from a discarded attempt remains in the output directory, and no stale `/dev/shm/vaapi-recorder-*` file remains. Omit the second `--reset-after` for a single discard, and repeat with `--no-audio` to check video-only discard.
+Expected client output includes `discarded 30 frames; continuing generation 1 at ...` then `discarded 60 frames; continuing generation 2 at ...`, with final `frames: 60` — only the surviving attempt. Confirm the final `.status.json` reports `ok: true`, the helper log contains two `discarding attempt` lines and `PCM buffered: 48000 samples, stale 0, gap 0`, the final MP4 has one video and one audio stream both one second long, no partial file from a discarded attempt remains in the output directory, and no stale `/dev/shm/vaapi-recorder-*` file remains. Omit the second `--reset-after` for a single discard, and repeat with `--no-audio` to check video-only discard.
 
 ## 4. Wine launch / IPC smoke test
 
 With GD running in the bottle, start a recording and check:
 
 * A `vaapi-recorder-helper` native process exists.
-* Geode log shows `Recording started ... AV1 CQP ..., async_depth ..., b_depth ..., gop ..., tiles ..., audio 48000 Hz/2 ch` (or `audio disabled`) and `Audio tap attached` when audio is enabled.
+* Geode log shows `Recording started ... AV1 CQP ..., async_depth ..., b_depth ..., gop ..., tiles ..., audio 48000 Hz/2 ch` (or `audio disabled`) and `Audio tap attached: ... s lock-free ring` when audio is enabled.
 * The level info screen shows a small **REC** button in the top-left corner, below the back button, without covering level stats or play controls.
 * Stopping produces an in-game "Recording saved: <filename>" notice with the path from `FinalStatus` (not just the earlier ack).
 * `status.json` says `"ok": true`, the MP4 probes as AV1 plus FLAC, and playback contains both picture and game audio.
@@ -133,7 +142,7 @@ With GD running in the bottle, start a recording and check:
 * Leave a level while recording (pause → exit). Confirm the "footage discarded" notice, the helper log shows `recording aborted`, and no new MP4 or `.status.json` appears in the output directory.
 * Finish the level (or quit) to stop; verify output duration and frame rate. With **Force High TPS** on, the preview should run at normal speed (not a quarter-speed slow motion) and the final video/audio duration should match the attempt. Time warp can still intentionally change wall-clock duration.
 * Play music/effects while recording; confirm the final MP4 has audible stereo audio in sync after a reset. Disable **Record Game Audio** and confirm the next file has no audio stream.
-* Repeat with **Force High TPS** enabled. The on-screen preview must move at normal speed, the Geode audio counters must show few dropped/underrun frames, and the final audio must not skip or run ahead of the video. Toggle the setting off and compare duration/sync.
+* Repeat with **Force High TPS** enabled. The on-screen preview must move at normal speed, the Geode final `Frame handoff` line must show `dropped 0` for audio under a normal load, and the final audio must not skip or run ahead of the video. Toggle the setting off and compare duration/sync.
 * Verify aspect ratio at the game's native frame size and with `Match Game Resolution` disabled.
 * Record the same level twice and confirm `<level>_<id>_2.mp4` is created.
 * If ffmpeg fails, confirm an in-game error notification includes a reason and the `.ffmpeg.log` path.
@@ -142,10 +151,10 @@ With GD running in the bottle, start a recording and check:
 
 ### Frame queue check
 
-* With the default queue depth of 3, play normally and confirm the Geode log ends with `Frame handoff: sent ...` including `audio: 48000 Hz/2 ch`.
-* To force backpressure, set `Frame Queue Depth` to 1 and record at 1080p/60. Gameplay should remain responsive; `duplicated` should be greater than zero when the worker falls behind, and the final video duration should still match the attempt.
-* Confirm `audio underrun frames` stays low during normal play. Brief underruns are padded with silence and do not shift A/V sync.
-* After a death/respawn, confirm `dropped` increases only for stale frames, the PCM ring is cleared, and the final video/audio still contains only the surviving attempt.
+* With the default queue depth of 3, play normally and confirm the Geode log ends with `Frame handoff: sent ...` including `audio: 48000 Hz/2 ch, sent N samples, produced ..., consumed ..., ring peak ..., dropped 0`.
+* To force backpressure, set `Frame Queue Depth` to 1 and record at 1080p/60. Gameplay should remain responsive; video `duplicated` should be greater than zero when the worker falls behind, but the audio `sent` count should still track `produced` and the final audio must not skip.
+* Confirm audio `dropped 0` during normal play. The audio worker drains continuously, so a slow video pipe must not cause silence padding or lost samples.
+* After a death/respawn, confirm video `dropped` increases only for stale frames, the audio generation resets, and the final video/audio still contains only the surviving attempt.
 
 ## 6. Regression / compatibility
 

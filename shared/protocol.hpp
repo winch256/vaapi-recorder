@@ -5,7 +5,7 @@
 namespace vaapi_recorder::protocol {
 
 constexpr uint32_t kMagic = 0x57415231;        // "WAR1"
-constexpr uint32_t kVersion = 7;               // typed frames + PCM audio + session abort
+constexpr uint32_t kVersion = 8;               // dedicated audio stream + generation controls
 constexpr uint8_t kAckAccepted = 1;
 constexpr uint8_t kAckRejected = 0;
 constexpr uint32_t kFinalFrameIndex = 0xFFFFFFFFu;
@@ -24,13 +24,18 @@ enum FrameFlags : uint32_t {
     FlipVertical = 1u << 0,
 };
 
-// Video and audio share one TCP stream. Audio payloads are interleaved
-// IEEE float32 little-endian PCM; `index` matches the video frame it belongs
-// to. Zero-size video messages with the special indices below remain the
-// discard/final controls.
+// Video and audio use separate TCP streams so a slow ffmpeg pipe can never
+// starve PCM delivery. Zero-size video messages with the special indices below
+// remain the discard/final controls.
 enum class MessageType : uint32_t {
     Video = 0,
-    Audio = 1,
+};
+
+enum class AudioMessageType : uint32_t {
+    Pcm = 0,    // interleaved IEEE float32 little-endian PCM
+    Reset = 1,  // discard buffered PCM and start a new attempt generation
+    Final = 2,  // audio stream drained; helper may mux once video is done
+    Abort = 3,  // discard the whole session
 };
 
 #pragma pack(push, 1)
@@ -61,6 +66,27 @@ struct FrameHeader {
     uint32_t type = static_cast<uint32_t>(MessageType::Video);
 };
 static_assert(sizeof(FrameHeader) == 12, "FrameHeader must be exactly 12 bytes");
+
+// Sent on the dedicated audio connection after the video handshake. The helper
+// validates it against the video stream's audio settings before accepting PCM.
+struct AudioHandshake {
+    uint32_t magic = kMagic;
+    uint32_t version = kVersion;
+    uint64_t token = 0;
+    uint32_t sampleRate = 0;
+    uint32_t channels = 0;
+};
+static_assert(sizeof(AudioHandshake) == 24, "AudioHandshake must be exactly 24 bytes");
+
+// Audio samples are numbered from the start of the current attempt; the number
+// is the sample clock, so video never paces or edits PCM.
+struct AudioHeader {
+    uint32_t size = 0;
+    uint32_t type = static_cast<uint32_t>(AudioMessageType::Pcm);
+    uint32_t generation = 0;
+    uint64_t sampleIndex = 0;
+};
+static_assert(sizeof(AudioHeader) == 20, "AudioHeader must be exactly 20 bytes");
 
 // Sent immediately after the output path. The helper may have renamed the
 // file (e.g. _2 suffix), so the mod needs the final path back.

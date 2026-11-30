@@ -5,7 +5,7 @@
   },
   "id": "wing.vaapi-recorder",
   "name": "VAAPI Recorder",
-  "version": "v0.7.6",
+  "version": "v0.8.0",
   "developer": "wing",
   "description": "Records Geometry Dash on Wine with a native AV1 VAAPI helper and optional FMOD audio capture.",
   "tags": ["utility", "performance"],
@@ -68,7 +68,7 @@
     "record-audio": {
       "type": "bool",
       "name": "Record Game Audio",
-      "description": "Captures the final FMOD mix as lossless 32-bit stereo FLAC alongside the AV1 video. Disable for video-only recordings.",
+      "description": "Captures the final FMOD mix as lossless 32-bit stereo FLAC alongside the AV1 video. Audio uses its own sample clock and IPC socket, so video stalls never drop, pad, or resample sound. Disable for video-only recordings.",
       "default": true
     },
     "force-tps": {
@@ -139,6 +139,7 @@
     "ipc-port": {
       "type": "int",
       "name": "Local IPC Port",
+      "description": "Video uses this port; the dedicated PCM stream uses the next port (27184 by default).",
       "default": 27183,
       "min": 1024,
       "max": 65535

@@ -13,6 +13,7 @@ bool spawnHelper(LaunchInfo const& info, std::string& error) {
     std::ostringstream args;
     args << " /c start /unix " << info.helperPath
          << " --port " << info.port
+         << " --audio-port " << info.audioPort
          << " --token " << info.token
          << " --width " << info.width
          << " --height " << info.height

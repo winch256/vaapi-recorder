@@ -8,6 +8,7 @@
 #include <Geode/utils/general.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <thread>
 
 namespace vaapi_recorder {
@@ -37,12 +38,19 @@ struct Recorder::Session {
     FrameQueue queue;
     AudioQueue audio;
     IpcClient ipc;
+    AudioIpcClient audioIpc;
     std::atomic<uint32_t> captured{0};
     std::atomic<uint32_t> duplicated{0};
     std::atomic<uint32_t> dropped{0};
-    std::atomic<uint32_t> audioUnderruns{0};
-    uint64_t audioSamplesSent = 0; // worker-owned
-    std::vector<float> audioScratch; // worker-owned
+    // Audio has its own sample clock and IPC worker. These atomics coordinate
+    // attempt resets, errors, and finalization with the video worker.
+    std::atomic<uint64_t> audioSamplesSent{0};
+    std::atomic<uint32_t> audioGeneration{0};
+    std::atomic<uint32_t> resetGeneration{0};
+    std::atomic<bool> audioDiscardRequested{false};
+    std::atomic<bool> audioAbortRequested{false};
+    std::atomic<bool> audioDone{false};
+    std::vector<float> audioScratch; // audio worker-owned
 };
 
 void FrameQueue::reset(size_t depth, size_t frameSize) {
@@ -280,14 +288,18 @@ void Recorder::reportCompletion(bool ok, std::string message, std::string path) 
 void Recorder::logFrameStats(Session const& session, uint32_t sent) const {
     geode::log::debug(
         "Frame handoff: sent {} (captured {}, duplicated {}, dropped {}); "
-        "audio: {} Hz/{} ch, underrun frames {}, dropped frames {}",
+        "audio: {} Hz/{} ch, sent {} samples, produced {}, consumed {}, "
+        "ring peak {}, dropped {}",
         sent,
         session.captured.load(std::memory_order_relaxed),
         session.duplicated.load(std::memory_order_relaxed),
         session.dropped.load(std::memory_order_relaxed),
         session.settings.audioSampleRate,
         session.settings.audioChannels,
-        session.audioUnderruns.load(std::memory_order_relaxed),
+        session.audioSamplesSent.load(std::memory_order_relaxed),
+        session.audio.producedFrames(),
+        session.audio.consumedFrames(),
+        session.audio.peakPendingFrames(),
         session.audio.droppedFrames());
 }
 
@@ -321,6 +333,7 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
     launch.device = session->settings.device;
     launch.output = session->settings.output;
     launch.port = session->settings.port;
+    launch.audioPort = session->settings.audioPort;
     launch.token = session->settings.token;
     launch.width = session->settings.width;
     launch.height = session->settings.height;
@@ -338,6 +351,30 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
         AudioCapture::get().stop();
         m_recording.store(false);
         return false;
+    }
+
+    // The helper opens its PCM listener only after the video handshake, so the
+    // video socket must be connected before audio starts retrying. The worker
+    // below reuses this connection instead of opening a second one.
+    if (!session->ipc.connect(session->settings, error)) {
+        AudioCapture::get().stop();
+        m_recording.store(false);
+        return false;
+    }
+
+    if (session->settings.audioEnabled) {
+        // connectLoopback retries here, keeping FMOD's callback independent of
+        // native helper startup timing.
+        if (!session->audioIpc.connect(session->settings.audioPort, session->settings.token,
+                                       session->settings.audioSampleRate,
+                                       session->settings.audioChannels, error)) {
+            std::string abortError;
+            session->ipc.abort(abortError);
+            session->ipc.close();
+            AudioCapture::get().stop();
+            m_recording.store(false);
+            return false;
+        }
     }
 
     auto frameSize = static_cast<size_t>(session->settings.width) *
@@ -367,13 +404,16 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
                   std::to_string(session->settings.audioChannels) + " ch"
             : "disabled");
 
+    if (session->settings.audioEnabled) {
+        std::thread([this, session] { audioWorker(session); }).detach();
+    }
     std::thread([this, session] { worker(session); }).detach();
     return true;
 }
 
 void Recorder::teardown() {
-    // Stop new PCM from entering the session's queue, but leave already
-    // buffered samples for the worker to pair with the final video frames.
+    // Stop new PCM from entering the ring, but leave already buffered samples
+    // for the audio worker to drain. Audio is no longer paced by video frames.
     AudioCapture::get().stop();
     if (m_session) m_session->queue.stop();
 
@@ -399,11 +439,14 @@ void Recorder::stop() {
 }
 
 void Recorder::cancel() {
-    // Set the flag before clearing m_recording: the worker exits its loop as
-    // soon as it sees m_recording false, and must already know to discard.
+    // Set the flag before clearing m_recording: both workers exit their loops
+    // as soon as they see m_recording false, and must already know to discard.
+    auto* session = m_session.get();
+    if (session) session->audioAbortRequested.store(true, std::memory_order_release);
     m_abortRequested.store(true, std::memory_order_release);
     if (!m_recording.exchange(false, std::memory_order_acq_rel)) {
         m_abortRequested.store(false, std::memory_order_release);
+        if (session) session->audioAbortRequested.store(false, std::memory_order_release);
         return;
     }
     teardown();
@@ -412,10 +455,13 @@ void Recorder::cancel() {
 
 void Recorder::discardFrames() {
     if (!m_recording.load(std::memory_order_acquire) || !m_session) return;
+    // One generation is shared by both streams. The video worker sends it in
+    // the reset frame payload; the audio worker sends it on the PCM socket.
+    const uint32_t generation = m_session->audioGeneration.fetch_add(1) + 1u;
+    m_session->resetGeneration.store(generation, std::memory_order_release);
+    m_session->audioDiscardRequested.store(true, std::memory_order_release);
     m_session->queue.requestDiscard();
     m_session->audio.clear();
-    // The next real frame clears audio again just before publish, so samples
-    // captured during the level reset never lead the first picture.
     m_session->captured.store(0, std::memory_order_release);
 }
 
@@ -432,15 +478,109 @@ void Recorder::captureFrame(cocos2d::CCNode* node) {
         return;
     }
 
-    if (session->captured.load(std::memory_order_relaxed) == 0) {
-        session->audio.clear();
-    }
+    // Audio may legitimately lead video: do not clear the tap here. A short
+    // lead is corrected by the helper when it muxes by sample clock.
 
     if (m_renderTexture) {
         m_renderTexture->capture(node, session->queue.data(slot), session->queue.size());
     }
     session->queue.publish(slot, generation);
     session->captured.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Recorder::audioWorker(std::shared_ptr<Session> session) {
+    geode::utils::thread::setName("VAAPI Recorder Audio");
+
+    auto isCurrent = [this, session] {
+        return m_currentSession.load(std::memory_order_acquire) == session.get();
+    };
+    const uint32_t channels = session->settings.audioChannels;
+    constexpr uint32_t kChunkFrames = 4096;
+    session->audioScratch.resize(static_cast<size_t>(kChunkFrames) * channels);
+
+    uint64_t sent = 0;
+    uint32_t generation = 0;
+    std::string error;
+
+    auto fail = [&](std::string const& message) {
+        session->audioAbortRequested.store(true, std::memory_order_release);
+        m_abortRequested.store(true, std::memory_order_release);
+        if (isCurrent()) m_recording.store(false, std::memory_order_release);
+        session->queue.stop();
+        reportError(message);
+    };
+
+    // Discard changes arrive from the game thread. Both streams carry the
+    // same generation so the helper can drop in-flight stale PCM safely.
+    auto applyReset = [&]() -> bool {
+        generation = session->resetGeneration.load(std::memory_order_acquire);
+        if (!session->audioIpc.reset(generation, error)) {
+            fail(error.empty() ? "failed to reset audio stream" : error);
+            return false;
+        }
+        sent = 0;
+        session->audioSamplesSent.store(0, std::memory_order_release);
+        return true;
+    };
+
+    auto pump = [&]() -> bool {
+        const uint32_t got = session->audio.read(session->audioScratch.data(), kChunkFrames);
+        if (got == 0) return true;
+
+        // A reset may have landed while the samples were being copied.
+        if (session->resetGeneration.load(std::memory_order_acquire) != generation) {
+            return applyReset();
+        }
+        const auto bytes = static_cast<size_t>(got) * channels * sizeof(float);
+        if (!session->audioIpc.sendPcm(
+                reinterpret_cast<uint8_t const*>(session->audioScratch.data()), bytes,
+                generation, sent, error)) {
+            fail(error.empty() ? "failed to send PCM" : error);
+            return false;
+        }
+        sent += got;
+        session->audioSamplesSent.store(sent, std::memory_order_release);
+        return true;
+    };
+
+    while (m_recording.load(std::memory_order_acquire)) {
+        if (session->audioAbortRequested.load(std::memory_order_acquire)) break;
+        if (session->resetGeneration.load(std::memory_order_acquire) != generation) {
+            if (!applyReset()) break;
+        }
+        if (!pump()) break;
+        if (!session->audio.hasPending()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    if (session->audioAbortRequested.load(std::memory_order_acquire)) {
+        std::string abortError;
+        if (!session->audioIpc.abort(abortError) && !abortError.empty()) {
+            geode::log::warn("Could not abort audio stream: {}", abortError);
+        }
+    } else {
+        // The DSP has been stopped by teardown(); drain whatever it already
+        // published, then tell the helper that the audio tail is complete.
+        for (;;) {
+            const uint32_t got = session->audio.read(session->audioScratch.data(), kChunkFrames);
+            if (got == 0) break;
+            const auto bytes = static_cast<size_t>(got) * channels * sizeof(float);
+            if (!session->audioIpc.sendPcm(
+                    reinterpret_cast<uint8_t const*>(session->audioScratch.data()), bytes,
+                    generation, sent, error)) {
+                fail(error.empty() ? "failed to drain PCM" : error);
+                break;
+            }
+            sent += got;
+            session->audioSamplesSent.store(sent, std::memory_order_release);
+        }
+        std::string finishError;
+        if (!session->audioIpc.finish(finishError) && !finishError.empty()) {
+            reportError(finishError);
+        }
+    }
+    session->audioDone.store(true, std::memory_order_release);
 }
 
 void Recorder::worker(std::shared_ptr<Session> session) {
@@ -450,6 +590,7 @@ void Recorder::worker(std::shared_ptr<Session> session) {
         return m_currentSession.load(std::memory_order_acquire) == session.get();
     };
     auto abort = [this, session, isCurrent](std::string const& message, uint32_t sent) {
+        session->audioAbortRequested.store(true, std::memory_order_release);
         if (isCurrent()) {
             m_recording.store(false);
             AudioCapture::get().stop();
@@ -461,7 +602,9 @@ void Recorder::worker(std::shared_ptr<Session> session) {
     };
 
     std::string error;
-    if (!session->ipc.connect(session->settings, error)) {
+    // start() connects synchronously so the helper can open its PCM listener
+    // before the audio client retries. Keep this fallback for robustness.
+    if (!session->ipc.connected() && !session->ipc.connect(session->settings, error)) {
         abort(error, 0);
         return;
     }
@@ -491,6 +634,7 @@ void Recorder::worker(std::shared_ptr<Session> session) {
 
     auto finishSession = [this, session, finalizeAndReport](uint32_t sent) {
         if (m_abortRequested.exchange(false, std::memory_order_acq_rel)) {
+            session->audioAbortRequested.store(true, std::memory_order_release);
             std::string abortError;
             if (!session->ipc.abort(abortError)) {
                 geode::log::warn("Could not request helper discard: {}", abortError);
@@ -509,48 +653,20 @@ void Recorder::worker(std::shared_ptr<Session> session) {
     }
 
     uint32_t index = 0;
-    uint64_t generation = session->queue.generation();
+    uint64_t frameGeneration = session->queue.generation();
 
     auto handleDiscard = [&]() -> bool {
         if (!session->queue.consumeDiscard()) return true;
 
+        const uint32_t generation = session->resetGeneration.load(std::memory_order_acquire);
         std::string discardError;
-        if (!session->ipc.discardAttempt(discardError)) {
+        if (!session->ipc.discardAttempt(generation, discardError)) {
             abort(discardError, index);
             return false;
         }
 
         index = 0;
-        generation = session->queue.generation();
-        session->audioSamplesSent = 0;
-        return true;
-    };
-
-    // PCM is paired with video by frame index, so A/V sync does not depend on
-    // when the FMOD thread happened to fill the ring.
-    auto sendAudioForFrame = [&](uint32_t frameIndex) -> bool {
-        const uint32_t sampleRate = session->settings.audioSampleRate;
-        const uint32_t channels = session->settings.audioChannels;
-        if (sampleRate == 0 || channels == 0) return true;
-
-        const uint64_t target = static_cast<uint64_t>(frameIndex + 1u) * sampleRate /
-                                session->settings.fps;
-        if (target <= session->audioSamplesSent) return true;
-        const uint32_t wanted = static_cast<uint32_t>(target - session->audioSamplesSent);
-
-        session->audioScratch.resize(static_cast<size_t>(wanted) * channels);
-        const uint32_t got = session->audio.read(session->audioScratch.data(), wanted);
-        if (got < wanted) {
-            session->audioUnderruns.fetch_add(wanted - got, std::memory_order_relaxed);
-        }
-        const auto bytes = static_cast<size_t>(wanted) * channels * sizeof(float);
-        if (!session->ipc.sendAudio(
-                reinterpret_cast<uint8_t const*>(session->audioScratch.data()), bytes,
-                frameIndex, error)) {
-            abort(error.empty() ? "failed to send audio" : error, frameIndex);
-            return false;
-        }
-        session->audioSamplesSent = target;
+        frameGeneration = session->queue.generation();
         return true;
     };
 
@@ -562,14 +678,12 @@ void Recorder::worker(std::shared_ptr<Session> session) {
         if (result == FrameQueue::WaitResult::Discard) continue;
         if (result == FrameQueue::WaitResult::Stop) break;
 
-        if (message.generation != generation ||
+        if (message.generation != frameGeneration ||
             (message.duplicate && !session->queue.hasLastFrame())) {
             session->queue.release(message.slot);
             session->dropped.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-
-        if (!sendAudioForFrame(index)) return;
 
         auto* pixels = message.duplicate ? session->queue.lastFrameData()
                                          : session->queue.data(message.slot);

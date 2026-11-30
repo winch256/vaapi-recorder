@@ -214,6 +214,11 @@ void startRecording() {
     settings.flags = protocol::FrameFlags::None;
     settings.audioEnabled = boolSetting("record-audio");
     settings.port = static_cast<uint16_t>(std::clamp<int64_t>(intSetting("ipc-port"), 1024, 65535));
+    // PCM uses the adjacent port on the same loopback interface. Keep the
+    // pair adjacent so users only need to configure one port.
+    settings.audioPort = settings.port == 65535
+        ? static_cast<uint16_t>(settings.port - 1)
+        : static_cast<uint16_t>(settings.port + 1);
     settings.helperPath = stringSetting("helper-path");
     settings.ffmpegPath = stringSetting("ffmpeg-path");
     settings.device = stringSetting("vaapi-device");

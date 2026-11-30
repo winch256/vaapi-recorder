@@ -65,98 +65,90 @@ bool AudioQueue::reset(uint32_t sampleRate, uint32_t channels, std::string& erro
         return false;
     }
 
-    // Two seconds of stereo PCM absorbs scheduling jitter without blocking
-    // either the audio callback or the IPC worker.
-    const size_t capacity = static_cast<size_t>(sampleRate) * 2u;
+    // A dedicated worker drains this ring continuously, so this only has to
+    // absorb a few hundred ms of IPC scheduling jitter. Sixteen seconds is a
+    // generous safety margin while still being only a few MiB of RAM.
+    const size_t capacity = static_cast<size_t>(sampleRate) * kRingSeconds;
     std::vector<float> data(capacity * channels, 0.f);
-
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_data.swap(data);
-        m_sampleRate = sampleRate;
-        m_channels = channels;
-        m_capacity = static_cast<uint32_t>(capacity);
-        m_read = 0;
-        m_write = 0;
-        m_available = 0;
-    }
+    m_data.swap(data);
+    m_sampleRate = sampleRate;
+    m_channels = channels;
+    m_capacity = static_cast<uint32_t>(capacity);
+    m_head.store(0, std::memory_order_release);
+    m_tail.store(0, std::memory_order_release);
+    m_clearRequest.store(0, std::memory_order_release);
+    m_clearApplied.store(0, std::memory_order_release);
     m_dropped.store(0, std::memory_order_release);
+    m_peak.store(0, std::memory_order_release);
     return true;
 }
 
 void AudioQueue::clear() {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_read = 0;
-    m_write = 0;
-    m_available = 0;
+    // Only the consumer writes m_tail. Publishing a request here keeps the
+    // ring single-producer/single-consumer even when a death happens on the
+    // game thread while the audio worker is mid-read.
+    m_clearRequest.fetch_add(1, std::memory_order_release);
 }
 
 void AudioQueue::write(float const* interleaved, uint32_t frames) {
     if (!interleaved || frames == 0 || m_channels == 0 || m_capacity == 0) return;
 
-    std::lock_guard<std::mutex> lock(m_mutex);
+    const uint64_t tail = m_tail.load(std::memory_order_acquire);
+    const uint64_t head = m_head.load(std::memory_order_relaxed);
+    const uint64_t pending = head - tail;
+    const uint32_t room = pending < m_capacity
+        ? static_cast<uint32_t>(m_capacity - pending) : 0u;
+    const uint32_t accepted = std::min(frames, room);
+    if (accepted < frames) {
+        m_dropped.fetch_add(frames - accepted, std::memory_order_relaxed);
+    }
+    if (accepted == 0) return;
 
-    uint32_t dropped = 0;
-    if (frames > m_capacity) {
-        // Keep only the newest part of an oversized callback block.
-        dropped = frames - m_capacity;
-        interleaved += static_cast<size_t>(dropped) * m_channels;
-        frames = m_capacity;
+    const uint32_t position = static_cast<uint32_t>(head % m_capacity);
+    const uint32_t first = std::min(accepted, m_capacity - position);
+    const size_t channels = m_channels;
+    const float* source = interleaved;
+    float* destination = m_data.data() + static_cast<size_t>(position) * channels;
+    std::memcpy(destination, source, static_cast<size_t>(first) * channels * sizeof(float));
+    if (accepted > first) {
+        std::memcpy(m_data.data(), source + static_cast<size_t>(first) * channels,
+                    static_cast<size_t>(accepted - first) * channels * sizeof(float));
     }
-    if (frames > m_capacity - m_available) {
-        // Drop the oldest unread samples. A short skip is preferable to a
-        // growing lag: the worker then reads audio that matches the current
-        // video frame instead of replaying stale sound.
-        const uint32_t overflow = frames - (m_capacity - m_available);
-        m_read = (m_read + overflow) % m_capacity;
-        m_available -= overflow;
-        dropped += overflow;
-    }
-    if (dropped) m_dropped.fetch_add(dropped, std::memory_order_relaxed);
+    m_head.store(head + accepted, std::memory_order_release);
 
-    const uint32_t first = std::min(frames, m_capacity - m_write);
-    const size_t channelCount = m_channels;
-    std::memcpy(m_data.data() + static_cast<size_t>(m_write) * channelCount,
-                interleaved, static_cast<size_t>(first) * channelCount * sizeof(float));
-    if (frames > first) {
-        std::memcpy(m_data.data(), interleaved + static_cast<size_t>(first) * channelCount,
-                    static_cast<size_t>(frames - first) * channelCount * sizeof(float));
-    }
-    m_write = (m_write + frames) % m_capacity;
-    m_available += frames;
+    const uint64_t newPending = (head + accepted) - m_tail.load(std::memory_order_acquire);
+    uint64_t peak = m_peak.load(std::memory_order_relaxed);
+    while (newPending > peak &&
+           !m_peak.compare_exchange_weak(peak, newPending, std::memory_order_relaxed)) {}
 }
 
 uint32_t AudioQueue::read(float* out, uint32_t frames) {
-    if (!out || frames == 0 || m_channels == 0 || m_capacity == 0) {
-        if (out && frames) {
-            std::memset(out, 0, static_cast<size_t>(frames) *
-                                    std::max<uint32_t>(1, m_channels) * sizeof(float));
-        }
-        return 0;
+    if (!out || frames == 0 || m_channels == 0 || m_capacity == 0) return 0;
+
+    const uint64_t requestedClear = m_clearRequest.load(std::memory_order_acquire);
+    if (requestedClear != m_clearApplied.load(std::memory_order_relaxed)) {
+        // Drop everything published so far. The DSP keeps advancing m_head,
+        // so new samples after this point are naturally numbered from here.
+        m_tail.store(m_head.load(std::memory_order_acquire), std::memory_order_release);
+        m_clearApplied.store(requestedClear, std::memory_order_release);
     }
 
-    uint32_t available = 0;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        available = std::min(frames, m_available);
-        const size_t channelCount = m_channels;
+    const uint64_t tail = m_tail.load(std::memory_order_acquire);
+    const uint64_t head = m_head.load(std::memory_order_acquire);
+    const uint32_t available = static_cast<uint32_t>(
+        std::min<uint64_t>(frames, head - tail));
+    if (available == 0) return 0;
 
-        const uint32_t first = std::min(available, m_capacity - m_read);
-        std::memcpy(out, m_data.data() + static_cast<size_t>(m_read) * channelCount,
-                    static_cast<size_t>(first) * channelCount * sizeof(float));
-        if (available > first) {
-            std::memcpy(out + static_cast<size_t>(first) * channelCount,
-                        m_data.data(),
-                        static_cast<size_t>(available - first) * channelCount * sizeof(float));
-        }
-        m_read = (m_read + available) % m_capacity;
-        m_available -= available;
+    const uint32_t position = static_cast<uint32_t>(tail % m_capacity);
+    const uint32_t first = std::min(available, m_capacity - position);
+    const size_t channels = m_channels;
+    std::memcpy(out, m_data.data() + static_cast<size_t>(position) * channels,
+                static_cast<size_t>(first) * channels * sizeof(float));
+    if (available > first) {
+        std::memcpy(out + static_cast<size_t>(first) * channels, m_data.data(),
+                    static_cast<size_t>(available - first) * channels * sizeof(float));
     }
-
-    if (available < frames) {
-        std::memset(out + static_cast<size_t>(available) * m_channels, 0,
-                    static_cast<size_t>(frames - available) * m_channels * sizeof(float));
-    }
+    m_tail.store(tail + available, std::memory_order_release);
     return available;
 }
 
@@ -281,8 +273,8 @@ bool AudioCapture::start(AudioQueue* queue, uint32_t& sampleRate, uint32_t& chan
     sampleRate = static_cast<uint32_t>(rate);
     channels = channelCount;
 
-    geode::log::info("Audio tap attached: {} Hz, {} channel(s), {} s ring",
-                     sampleRate, channels, 2);
+    geode::log::info("Audio tap attached: {} Hz, {} channel(s), {} s lock-free ring",
+                     sampleRate, channels, AudioQueue::kRingSeconds);
     return true;
 }
 

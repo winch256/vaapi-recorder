@@ -2,7 +2,7 @@
 
 Standalone Geometry Dash recording mod for Linux/Wine/Bottles with a native AV1 VAAPI hardware-encoding helper.
 
-**Status:** Protocol v7 adds session abort on level exit and optional stereo audio capture: a passthrough FMOD DSP taps the final game mix into a bounded PCM ring, the helper buffers raw PCM in `/dev/shm`, and ffmpeg muxes it with AV1 into lossless FLAC after the video is finalized. v0.7.6 keeps the level-menu **REC** button, restart-and-record/stop shortcut, death/respawn discard, bounded frame queue, force-TPS real-time pacing, odd-dimension rounding, and the decoded-frame `clap` crop metadata restored from v0.7.4. This AMD VAAPI stack codes 1080p as `1920x1082`; Nautilus still reports that coded size, but FFmpeg/VLC honor the crop and display `1920x1080` without the two padded rows. AV1 CQP encoding, unique-file naming, RAM buffering, and final-status reporting are verified end to end through Wine. Restart GD to load the updated `.geode`.
+**Status:** Protocol v8 makes audio authoritative: a pass-through FMOD DSP taps the final game mix into a lock-free ring and a dedicated IPC worker streams PCM on its own loopback socket (video port + 1), so a slow video pipe can no longer drop, pad, or resample sound. The helper writes every sample to `/dev/shm` with a monotonic sample index and muxes AV1 with lossless 32-bit FLAC by sample timing, without `-shortest`. v0.8.0 keeps the level-menu **REC** button, restart-and-record/stop shortcut, death/respawn discard, session abort on level exit, bounded frame queue, force-TPS real-time pacing, odd-dimension rounding, and decoded-frame `clap` crop metadata. This AMD VAAPI stack codes 1080p as `1920x1082`; Nautilus still reports that coded size, but FFmpeg/VLC honor the crop and display `1920x1080`. AV1 CQP encoding, unique-file naming, RAM buffering, final-status reporting, and the v8 audio/reset/abort protocol are verified through Wine. Restart GD to load the updated `.geode`.
 
 ## Quick start
 
@@ -52,6 +52,8 @@ Use the small **REC** button at the top-left of a level's info screen to start p
 * Capture uses a small frame queue (default 3). If the encoder falls behind and the queue fills, the recorder sends duplicate frames to keep video timing rather than freezing gameplay.
 * **Force High TPS** uses fixed 240 Hz substeps that consume real elapsed time, so the preview and audio stay at normal speed instead of the preview slowing down.
 * **Record Game Audio** is on by default. It captures the final FMOD master mix as stereo float PCM and muxes it into lossless 32-bit FLAC; disable it for video-only recordings.
+* Audio is the clock: PCM has its own socket and monotonic sample index. Video frames are duplicated by the bounded frame queue when encoding falls behind, but PCM is never paced by frame index, padded with silence, or resampled.
+* Video IPC uses `ipc-port` (27183 by default); PCM uses the adjacent port (27184). Only one port setting needs adjustment.
 * The helper encodes video and buffers audio in `/dev/shm`, then copies the finalized MP4 to storage only after ffmpeg succeeds; discarded or failed attempts leave no partial video.
 * FLAC stays inside the existing `.mp4` output; ffmpeg and VLC support it, but some older players expect AAC in MP4.
 * Shader layers are flipped only inside the capture FBO, so the on-screen preview stays upright and the game remains fully playable while recording.

@@ -9,13 +9,16 @@
 #include <netinet/in.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -30,6 +33,7 @@ using namespace vaapi_recorder::protocol;
 
 struct Options {
     uint16_t port = 0;
+    uint16_t audioPort = 0;
     uint64_t token = 0;
     uint32_t width = 0;
     uint32_t height = 0;
@@ -64,6 +68,11 @@ bool parseArgs(int argc, char** argv, Options& out) {
             int port = std::atoi(argv[i]);
             if (port < 1024 || port > 65535) return false;
             out.port = static_cast<uint16_t>(port);
+        } else if (key == "--audio-port") {
+            if (!next(i)) return false;
+            int port = std::atoi(argv[i]);
+            if (port < 1024 || port > 65535) return false;
+            out.audioPort = static_cast<uint16_t>(port);
         } else if (key == "--token") {
             if (!next(i)) return false;
             out.token = std::strtoull(argv[i], nullptr, 10);
@@ -112,16 +121,16 @@ bool parseArgs(int argc, char** argv, Options& out) {
             out.device = argv[i];
         } else if (key == "--help") {
             std::fprintf(stderr,
-                "usage: vaapi-recorder-helper --port N --token N --width N --height N "
-                "--fps N --global-quality N --async-depth N --b-depth N --gop N "
-                "--output PATH [--tiles CxR] [--tile-groups N] [--codec N] "
-                "[--ffmpeg PATH] [--device PATH]\n"
+                "usage: vaapi-recorder-helper --port N --audio-port N --token N "
+                "--width N --height N --fps N --global-quality N --async-depth N "
+                "--b-depth N --gop N --output PATH [--tiles CxR] [--tile-groups N] "
+                "[--codec N] [--ffmpeg PATH] [--device PATH]\n"
                 "  global-quality: 1-51 CQP value (0 means unset)\n"
                 "  async-depth:    1-64\n"
                 "  b-depth:        1-4\n"
                 "  gop:            1-10000 keyframe interval in frames\n"
                 "  tiles:          optional CxR, e.g. 2x2; 0x0 or omitted = auto\n"
-                "  audio:          f32le rate/channels arrive in the v7 handshake\n");
+                "  audio:          f32le rate/channels arrive in the v8 audio handshake\n");
             std::exit(0);
         } else {
             logLine("warn", "unknown argument: " + key);
@@ -138,7 +147,8 @@ bool parseArgs(int argc, char** argv, Options& out) {
     if (out.tileGroups == 0 || out.tileGroups > 16) return false;
     if (out.output.size() >= sizeof(Ack{}.path)) return false;
 
-    return out.port != 0 && out.token != 0 && out.width != 0 && out.height != 0 &&
+    return out.port != 0 && out.audioPort != 0 && out.audioPort != out.port &&
+           out.token != 0 && out.width != 0 && out.height != 0 &&
            out.fps != 0 && !out.output.empty();
 }
 
@@ -250,6 +260,40 @@ bool waitForClient(int listener, int timeoutSeconds) {
     return ready > 0 && FD_ISSET(listener, &readfds);
 }
 
+/// Wait for the PCM client while also watching the video socket. The mod
+/// connects video first, then audio; if that second connection fails it sends
+/// an abort on the video socket. Detecting it here avoids publishing any
+/// diagnostic artifacts for a session that was explicitly discarded.
+enum class AudioWaitResult { Ready, Timeout, Canceled, Error };
+
+AudioWaitResult waitForAudioClient(int listener, int videoClient, int timeoutSeconds) {
+    const uint32_t videoType = static_cast<uint32_t>(MessageType::Video);
+    fd_set readfds;
+    FD_ZERO(&readfds);
+    FD_SET(listener, &readfds);
+    FD_SET(videoClient, &readfds);
+    timeval tv{timeoutSeconds, 0};
+    const int ready = ::select(std::max(listener, videoClient) + 1, &readfds,
+                               nullptr, nullptr, &tv);
+    if (ready < 0) return AudioWaitResult::Error;
+    if (ready == 0) return AudioWaitResult::Timeout;
+    if (FD_ISSET(listener, &readfds)) return AudioWaitResult::Ready;
+
+    if (FD_ISSET(videoClient, &readfds)) {
+        FrameHeader header{};
+        const ssize_t got = ::recv(videoClient, &header, sizeof(header), MSG_PEEK);
+        if (got <= 0) return AudioWaitResult::Canceled;
+        if (static_cast<size_t>(got) >= sizeof(header) &&
+            header.type == videoType && header.size == 0) {
+            return AudioWaitResult::Canceled;
+        }
+        // No video frames are expected before the PCM handshake. Treat any
+        // other early payload as a discarded attempt rather than storing it.
+        return AudioWaitResult::Canceled;
+    }
+    return AudioWaitResult::Error;
+}
+
 /// Never overwrite an existing recording: append _2, _3, ... before the extension.
 std::string uniquePath(const std::string& requested) {
     namespace fs = std::filesystem;
@@ -282,11 +326,6 @@ void removePath(const std::string& path) {
     std::filesystem::remove(path, ec);
 }
 
-void closePcmFile(int& fd) {
-    if (fd >= 0) ::close(fd);
-    fd = -1;
-}
-
 void clearRamAttempt(RamAttempt& attempt) {
     removePath(attempt.video);
     removePath(attempt.audio);
@@ -314,14 +353,143 @@ bool makeRamAttempt(RamAttempt& attempt, bool audioEnabled, std::string& error) 
     return true;
 }
 
-bool openPcmFile(std::string const& path, int& fd, std::string& error) {
-    closePcmFile(fd);
-    fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+/// State shared by the video loop and the dedicated PCM reader thread.
+struct SharedAudioState {
+    std::mutex mutex;
+    int fd = -1;
+    std::atomic<uint32_t> generation{0};
+    std::atomic<uint64_t> expectedSample{0};
+    std::atomic<bool> paused{false};
+    std::atomic<bool> stop{false};
+    std::atomic<bool> aborted{false};
+    std::atomic<bool> done{false};
+    std::atomic<bool> failed{false};
+    uint64_t writtenSamples = 0; // guarded by mutex
+    uint64_t staleSamples = 0;   // guarded by mutex
+    uint64_t gapSamples = 0;     // guarded by mutex
+};
+
+void closeSharedPcm(SharedAudioState& audio) {
+    std::lock_guard<std::mutex> lock(audio.mutex);
+    if (audio.fd >= 0) ::close(audio.fd);
+    audio.fd = -1;
+}
+
+bool openSharedPcm(const std::string& path, SharedAudioState& audio, std::string& error) {
+    closeSharedPcm(audio);
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) {
         error = errorMessage("open RAM audio buffer");
         return false;
     }
+    std::lock_guard<std::mutex> lock(audio.mutex);
+    audio.fd = fd;
     return true;
+}
+
+void resetPcmBuffer(SharedAudioState& audio, uint32_t generation) {
+    std::lock_guard<std::mutex> lock(audio.mutex);
+    if (audio.fd >= 0) {
+        ::lseek(audio.fd, 0, SEEK_SET);
+        ::ftruncate(audio.fd, 0);
+    }
+    audio.generation.store(generation, std::memory_order_release);
+    audio.expectedSample.store(0, std::memory_order_release);
+    audio.writtenSamples = 0;
+    audio.staleSamples = 0;
+    audio.gapSamples = 0;
+}
+
+bool writePcmChunk(SharedAudioState& audio, uint32_t generation, uint64_t sampleIndex,
+                   const uint8_t* data, size_t size, size_t sampleBytes) {
+    const uint64_t frames = size / sampleBytes;
+    std::lock_guard<std::mutex> lock(audio.mutex);
+    if (audio.paused.load(std::memory_order_acquire) ||
+        generation != audio.generation.load(std::memory_order_acquire) ||
+        sampleIndex < audio.expectedSample.load(std::memory_order_acquire)) {
+        // A stale message from a discarded attempt must never be muxed.
+        audio.staleSamples += frames;
+        return true;
+    }
+    const uint64_t expected = audio.expectedSample.load(std::memory_order_acquire);
+    if (sampleIndex > expected) {
+        // Missing samples are recorded as a gap in the log; never pad with
+        // silence, because that would alter the captured mix.
+        audio.gapSamples += sampleIndex - expected;
+    }
+    if (audio.fd < 0 || !writeAll(audio.fd, data, size)) return false;
+    audio.expectedSample.store(sampleIndex + frames, std::memory_order_release);
+    audio.writtenSamples += frames;
+    return true;
+}
+
+void audioReader(int client, const Handshake& videoHandshake,
+                 const std::string& outputPath, SharedAudioState& audio) {
+    AudioHandshake request{};
+    if (!readExact(client, &request, sizeof(request))) {
+        logLine("error", "audio handshake was not received");
+        audio.failed.store(true, std::memory_order_release);
+        audio.done.store(true, std::memory_order_release);
+        ::close(client);
+        return;
+    }
+    const bool valid = request.magic == kMagic && request.version == kVersion &&
+        request.token == videoHandshake.token &&
+        request.sampleRate == videoHandshake.audioSampleRate &&
+        request.channels == videoHandshake.audioChannels &&
+        request.channels > 0 && request.channels <= 8;
+    if (!sendAck(client, valid ? kAckAccepted : kAckRejected, outputPath) || !valid) {
+        logLine("error", "invalid audio handshake");
+        audio.failed.store(true, std::memory_order_release);
+        audio.done.store(true, std::memory_order_release);
+        ::close(client);
+        return;
+    }
+
+    const size_t sampleBytes = static_cast<size_t>(videoHandshake.audioChannels) * sizeof(float);
+    std::vector<uint8_t> payload;
+    for (;;) {
+        AudioHeader header{};
+        if (!readExact(client, &header, sizeof(header))) {
+            if (!audio.stop.load(std::memory_order_acquire)) {
+                logLine("error", "audio stream closed before its final marker");
+                audio.failed.store(true, std::memory_order_release);
+            }
+            break;
+        }
+        const auto type = static_cast<AudioMessageType>(header.type);
+        if (type == AudioMessageType::Abort) {
+            audio.aborted.store(true, std::memory_order_release);
+            audio.stop.store(true, std::memory_order_release);
+            break;
+        }
+        if (type == AudioMessageType::Final) break;
+        if (type == AudioMessageType::Reset) {
+            resetPcmBuffer(audio, header.generation);
+            continue;
+        }
+        if (type != AudioMessageType::Pcm || header.size == 0 ||
+            header.size % sampleBytes != 0) {
+            logLine("error", "invalid audio message");
+            audio.failed.store(true, std::memory_order_release);
+            break;
+        }
+        payload.resize(header.size);
+        if (!readExact(client, payload.data(), payload.size())) {
+            logLine("error", "truncated PCM payload");
+            audio.failed.store(true, std::memory_order_release);
+            break;
+        }
+        if (!writePcmChunk(audio, header.generation, header.sampleIndex,
+                           payload.data(), payload.size(), sampleBytes)) {
+            logLine("error", "failed to buffer PCM in RAM");
+            audio.failed.store(true, std::memory_order_release);
+            break;
+        }
+    }
+
+    audio.done.store(true, std::memory_order_release);
+    ::close(client);
 }
 
 bool ensureParent(const std::string& path, std::string& error) {
@@ -1047,7 +1215,9 @@ int run(const Options& opt) {
 
     const bool audioEnabled = handshake.audioSampleRate != 0;
     RamAttempt ram;
-    int audioFile = -1;
+    SharedAudioState audioState;
+    std::thread audioThread;
+    int audioClient = -1;
     std::string ramError;
     if (!makeRamAttempt(ram, audioEnabled, ramError)) {
         logLine("error", "RAM buffer failed: " + ramError);
@@ -1056,7 +1226,7 @@ int run(const Options& opt) {
         writeStatus(statusPath, false, 0, -1, "RAM buffer failed: " + ramError);
         return 1;
     }
-    if (audioEnabled && !openPcmFile(ram.audio, audioFile, ramError)) {
+    if (audioEnabled && !openSharedPcm(ram.audio, audioState, ramError)) {
         logLine("error", "RAM audio buffer failed: " + ramError);
         sendAck(client, kAckRejected, {});
         clearRamAttempt(ram);
@@ -1069,7 +1239,7 @@ int run(const Options& opt) {
 
     if (!sendAck(client, kAckAccepted, plannedOutput)) {
         logLine("error", "failed to send ack");
-        closePcmFile(audioFile);
+        closeSharedPcm(audioState);
         clearRamAttempt(ram);
         ::close(client);
         writeStatus(statusPath, false, 0, -1, "ack failed");
@@ -1087,16 +1257,63 @@ int run(const Options& opt) {
         reason += "; see " + diagnosticLog;
         writeStatus(diagnosticPath + ".status.json", false, frames, exitCode, reason);
         sendFinalStatus(client, false, frames, exitCode, reason, diagnosticPath);
-        closePcmFile(audioFile);
+        closeSharedPcm(audioState);
         clearRamAttempt(ram);
         ::close(client);
         return 1;
     };
 
+    if (audioEnabled) {
+        // The audio listener opens only after the video handshake so a single
+        // configured video port can imply a stable adjacent PCM port.
+        int audioListener = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (audioListener >= 0) {
+            int reuse = 1;
+            ::setsockopt(audioListener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_port = htons(opt.audioPort);
+            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (::bind(audioListener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
+                ::listen(audioListener, 1) < 0) {
+                logLine("error", "audio listener failed: " + std::string(std::strerror(errno)));
+                ::close(audioListener);
+                audioListener = -1;
+            }
+        }
+        const AudioWaitResult audioWait = audioListener < 0
+            ? AudioWaitResult::Error
+            : waitForAudioClient(audioListener, client, 20);
+        if (audioWait == AudioWaitResult::Canceled) {
+            logLine("info", "recording aborted before PCM client connected; discarding footage");
+            if (audioListener >= 0) ::close(audioListener);
+            closeSharedPcm(audioState);
+            clearRamAttempt(ram);
+            ::close(client);
+            return 0;
+        }
+        if (audioWait != AudioWaitResult::Ready) {
+            const char* reason = audioWait == AudioWaitResult::Timeout
+                ? "no audio client connected within 20s"
+                : "audio listener failed";
+            logLine("error", reason);
+            if (audioListener >= 0) ::close(audioListener);
+            return failAfterAck(reason, 0, -1);
+        }
+        audioClient = ::accept(audioListener, nullptr, nullptr);
+        ::close(audioListener);
+        if (audioClient < 0) {
+            logLine("error", errorMessage("accept audio client"));
+            return failAfterAck("audio accept failed", 0, -1);
+        }
+        const std::string audioAckPath = plannedOutput;
+        audioThread = std::thread([client = audioClient, &handshake, audioAckPath, &audioState] {
+            audioReader(client, handshake, audioAckPath, audioState);
+        });
+        logLine("info", "accepted PCM client on 127.0.0.1:" + std::to_string(opt.audioPort));
+    }
+
     const uint32_t videoType = static_cast<uint32_t>(MessageType::Video);
-    const uint32_t audioType = static_cast<uint32_t>(MessageType::Audio);
-    const size_t audioSampleBytes =
-        static_cast<size_t>(handshake.audioChannels) * sizeof(float);
     const std::string audioInfo = audioEnabled
         ? std::to_string(handshake.audioSampleRate) + " Hz/" +
               std::to_string(handshake.audioChannels) + " ch f32le -> 32-bit FLAC"
@@ -1120,7 +1337,6 @@ int run(const Options& opt) {
 
     const size_t expected = static_cast<size_t>(handshake.width) * handshake.height * 4u;
     std::vector<uint8_t> frame(expected);
-    std::vector<uint8_t> audioPayload;
     uint64_t frameCount = 0;
     bool failed = false;
 
@@ -1128,13 +1344,20 @@ int run(const Options& opt) {
         FrameHeader header{};
         if (!readExact(client, &header, sizeof(header))) break;
 
-        const bool control = header.size == 0 && header.type == videoType;
-        if (control && header.index == kResetFrameIndex) {
-            // A death/respawn discards everything already sent but keeps this
-            // TCP session (and therefore the recording) alive.
+        const bool zeroControl = header.size == 0 && header.type == videoType;
+        if (header.type == videoType && header.index == kResetFrameIndex &&
+            header.size == sizeof(uint32_t)) {
+            // A death/respawn discards both streams but keeps the sessions alive.
+            uint32_t generation = 0;
+            if (!readExact(client, &generation, sizeof(generation))) {
+                logLine("error", "truncated discard generation");
+                failed = true;
+                break;
+            }
             logLine("info", "discarding attempt after " + std::to_string(frameCount) + " frames");
+            audioState.paused.store(true, std::memory_order_release);
             stopEncoder(encoder, true);
-            closePcmFile(audioFile);
+            closeSharedPcm(audioState);
             clearRamAttempt(ram);
 
             std::string restartError;
@@ -1144,12 +1367,16 @@ int run(const Options& opt) {
                 ::close(client);
                 return 1;
             }
-            if (audioEnabled && !openPcmFile(ram.audio, audioFile, restartError)) {
+            if (audioEnabled && !openSharedPcm(ram.audio, audioState, restartError)) {
                 logLine("error", "failed to reset RAM audio buffer: " + restartError);
                 sendAck(client, kAckRejected, {});
                 clearRamAttempt(ram);
                 ::close(client);
                 return 1;
+            }
+            if (audioEnabled) {
+                resetPcmBuffer(audioState, generation);
+                audioState.paused.store(false, std::memory_order_release);
             }
 
             plannedOutput = uniquePath(opt.output);
@@ -1158,12 +1385,11 @@ int run(const Options& opt) {
             }
             frameCount = 0;
             failed = false;
-            audioPayload.clear();
 
             if (!startEncoder(opt, handshake, ram.video, ram.log, encoder)) {
                 logLine("error", "failed to restart ffmpeg after discard");
                 sendAck(client, kAckRejected, {});
-                closePcmFile(audioFile);
+                closeSharedPcm(audioState);
                 clearRamAttempt(ram);
                 ::close(client);
                 return 1;
@@ -1171,7 +1397,7 @@ int run(const Options& opt) {
             if (!sendAck(client, kAckAccepted, plannedOutput)) {
                 logLine("error", "failed to send discard ack");
                 stopEncoder(encoder, true);
-                closePcmFile(audioFile);
+                closeSharedPcm(audioState);
                 clearRamAttempt(ram);
                 ::close(client);
                 return 1;
@@ -1179,47 +1405,29 @@ int run(const Options& opt) {
             continue;
         }
 
-        if (control && header.index == kAbortFrameIndex) {
+        if (zeroControl && header.index == kAbortFrameIndex) {
             // Leaving a level discards the whole session: kill ffmpeg, drop
             // the RAM buffers and exit without publishing a file or status.
             logLine("info", "recording aborted; discarding buffered footage");
+            audioState.aborted.store(true, std::memory_order_release);
+            audioState.stop.store(true, std::memory_order_release);
+            if (audioClient >= 0) ::shutdown(audioClient, SHUT_RDWR);
             stopEncoder(encoder, true);
-            closePcmFile(audioFile);
+            closeSharedPcm(audioState);
+            if (audioThread.joinable()) audioThread.join();
             clearRamAttempt(ram);
             ::close(client);
             return 0;
         }
 
-        if (control && header.index == kFinalFrameIndex) break; // explicit stop
-        if (header.size == 0) {
-            logLine("error", "unexpected zero-size message");
+        if (zeroControl && header.index == kFinalFrameIndex) break; // explicit stop
+        if (header.size == 0 || header.type != videoType) {
+            logLine("error", "unexpected control message on the video stream");
             failed = true;
             break;
         }
 
-        if (header.type == audioType) {
-            if (!audioEnabled || audioSampleBytes == 0 ||
-                header.size % audioSampleBytes != 0 || header.index != frameCount) {
-                logLine("error", "invalid audio message at frame " +
-                                     std::to_string(header.index));
-                failed = true;
-                break;
-            }
-            audioPayload.resize(header.size);
-            if (!readExact(client, audioPayload.data(), audioPayload.size())) {
-                logLine("error", "truncated audio payload");
-                failed = true;
-                break;
-            }
-            if (!writeAll(audioFile, audioPayload.data(), audioPayload.size())) {
-                logLine("error", "failed to buffer audio in RAM");
-                failed = true;
-                break;
-            }
-            continue;
-        }
-
-        if (header.type != videoType || header.size != expected ||
+        if (header.size != expected ||
             header.index != frameCount) {
             logLine("error", "unexpected video frame message (size " +
                                  std::to_string(header.size) + ", index " +
@@ -1244,8 +1452,21 @@ int run(const Options& opt) {
     }
 
     int exitCode = stopEncoder(encoder, false);
-    closePcmFile(audioFile); // make the buffered PCM visible to the mux process
-    bool ok = !failed && exitCode == 0;
+    // The final audio marker is sent on its own socket; wait for the PCM tail
+    // before closing the file so ffmpeg sees every captured sample.
+    if (audioThread.joinable()) audioThread.join();
+    closeSharedPcm(audioState);
+    {
+        std::lock_guard<std::mutex> lock(audioState.mutex);
+        logLine("info", "PCM buffered: " + std::to_string(audioState.writtenSamples) +
+                            " samples, stale " + std::to_string(audioState.staleSamples) +
+                            ", gap " + std::to_string(audioState.gapSamples));
+    }
+    // An audio-side abort can arrive even if the video socket closed before
+    // its own abort marker; that must discard the take, not publish a partial.
+    const bool audioAborted = audioState.aborted.load(std::memory_order_acquire);
+    bool ok = !failed && !audioAborted &&
+              !audioState.failed.load(std::memory_order_acquire) && exitCode == 0;
 
     // AMD VAAPI can advertise 1920x1080 in the MP4 while the AV1 bitstream
     // decodes as 1920x1082. Probe one frame and add the missing crop metadata
@@ -1273,7 +1494,11 @@ int run(const Options& opt) {
     }
 
     std::string reason;
-    if (failed) reason = "audio/video stream transfer failed";
+    if (failed) reason = "video stream transfer failed";
+    if (audioState.failed.load(std::memory_order_acquire)) {
+        if (!reason.empty()) reason += "; ";
+        reason += "audio stream transfer failed";
+    }
     if (exitCode != 0) {
         if (!reason.empty()) reason += "; ";
         reason += "ffmpeg exited with code " + std::to_string(exitCode);

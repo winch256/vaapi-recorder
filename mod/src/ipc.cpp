@@ -52,6 +52,35 @@ bool recvAll(SocketHandle socket, uint8_t* data, size_t length) {
     return true;
 }
 
+SocketHandle connectLoopback(uint16_t port, std::string& error) {
+    // The helper opens its audio listener only after the video handshake, so
+    // allow enough time for the TCP connect to succeed without blocking FMOD.
+    constexpr int kAttempts = 400;
+    for (int attempt = 0; attempt < kAttempts; ++attempt) {
+        SocketHandle socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (socket == INVALID_SOCKET) {
+            error = "socket failed: " + std::to_string(WSAGetLastError());
+            return INVALID_SOCKET;
+        }
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (::connect(socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+            return socket;
+        }
+
+        ::closesocket(socket);
+        if (attempt == kAttempts - 1) {
+            error = "could not connect to helper on port " + std::to_string(port);
+            return INVALID_SOCKET;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    return INVALID_SOCKET;
+}
+
 } // namespace
 
 IpcClient::~IpcClient() {
@@ -75,29 +104,8 @@ bool IpcClient::connect(StreamSettings const& settings, std::string& error) {
     close();
     m_outputPath.clear();
 
-    constexpr int kAttempts = 80;
-    for (int attempt = 0; attempt < kAttempts; ++attempt) {
-        m_socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (m_socket == INVALID_SOCKET) {
-            error = "socket failed: " + std::to_string(WSAGetLastError());
-            return false;
-        }
-
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(settings.port);
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-        if (::connect(m_socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
-            break;
-        }
-        close();
-        if (attempt == kAttempts - 1) {
-            error = "could not connect to helper on port " + std::to_string(settings.port);
-            return false;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
-    }
+    m_socket = connectLoopback(settings.port, error);
+    if (m_socket == INVALID_SOCKET) return false;
 
     int noDelay = 1;
     ::setsockopt(m_socket, IPPROTO_TCP, TCP_NODELAY,
@@ -170,8 +178,7 @@ bool IpcClient::sendPayload(protocol::MessageType type, uint8_t const* data, siz
     header.type = static_cast<uint32_t>(type);
     if (!sendAll(m_socket, reinterpret_cast<uint8_t const*>(&header), sizeof(header)) ||
         !sendAll(m_socket, data, size)) {
-        error = type == protocol::MessageType::Audio ? "failed to send audio"
-                                                     : "failed to send frame";
+        error = "failed to send frame";
         close();
         return false;
     }
@@ -182,20 +189,18 @@ bool IpcClient::sendFrame(uint8_t const* data, size_t size, uint32_t index, std:
     return sendPayload(protocol::MessageType::Video, data, size, index, error);
 }
 
-bool IpcClient::sendAudio(uint8_t const* data, size_t size, uint32_t index, std::string& error) {
-    return sendPayload(protocol::MessageType::Audio, data, size, index, error);
-}
-
-bool IpcClient::discardAttempt(std::string& error) {
+bool IpcClient::discardAttempt(uint32_t generation, std::string& error) {
     if (m_socket == INVALID_SOCKET) {
         error = "IPC socket is closed";
         return false;
     }
 
     FrameHeader control{};
+    control.size = sizeof(generation);
     control.index = kResetFrameIndex;
     control.type = static_cast<uint32_t>(MessageType::Video);
-    if (!sendAll(m_socket, reinterpret_cast<uint8_t const*>(&control), sizeof(control))) {
+    if (!sendAll(m_socket, reinterpret_cast<uint8_t const*>(&control), sizeof(control)) ||
+        !sendAll(m_socket, reinterpret_cast<uint8_t const*>(&generation), sizeof(generation))) {
         error = "failed to request discard";
         close();
         return false;
@@ -266,6 +271,121 @@ bool IpcClient::finish(FinalStatus& status, std::string& error) {
     if (status.pathLength > 0 && status.pathLength <= sizeof(status.path)) {
         m_outputPath.assign(status.path, status.pathLength);
     }
+    return true;
+}
+
+AudioIpcClient::~AudioIpcClient() {
+    close();
+}
+
+bool AudioIpcClient::connected() const {
+    return m_socket != INVALID_SOCKET;
+}
+
+void AudioIpcClient::close() {
+    if (m_socket != INVALID_SOCKET) {
+        ::shutdown(m_socket, SD_BOTH);
+        ::closesocket(m_socket);
+        m_socket = INVALID_SOCKET;
+    }
+}
+
+bool AudioIpcClient::connect(uint16_t port, uint64_t token, uint32_t sampleRate,
+                             uint32_t channels, std::string& error) {
+    if (!ensureWinsock(error)) return false;
+    close();
+
+    m_socket = connectLoopback(port, error);
+    if (m_socket == INVALID_SOCKET) return false;
+
+    int noDelay = 1;
+    ::setsockopt(m_socket, IPPROTO_TCP, TCP_NODELAY,
+                 reinterpret_cast<char const*>(&noDelay), sizeof(noDelay));
+
+    AudioHandshake handshake;
+    handshake.token = token;
+    handshake.sampleRate = sampleRate;
+    handshake.channels = channels;
+    if (!sendAll(m_socket, reinterpret_cast<uint8_t const*>(&handshake), sizeof(handshake))) {
+        error = "failed to send audio handshake";
+        close();
+        return false;
+    }
+
+    Ack ack;
+    if (!recvAll(m_socket, reinterpret_cast<uint8_t*>(&ack), sizeof(ack))) {
+        error = "helper closed before acknowledging the audio stream";
+        close();
+        return false;
+    }
+    if (ack.accepted != kAckAccepted) {
+        error = "helper rejected the audio handshake";
+        close();
+        return false;
+    }
+
+    geode::log::debug("Audio IPC connected to native helper on port {}", port);
+    return true;
+}
+
+bool AudioIpcClient::sendPcm(uint8_t const* data, size_t size, uint32_t generation,
+                             uint64_t sampleIndex, std::string& error) {
+    if (m_socket == INVALID_SOCKET) {
+        error = "audio IPC socket is closed";
+        return false;
+    }
+    if (!data || size == 0 || size > 0xFFFFFFFFull) {
+        error = "empty or oversized PCM payload";
+        return false;
+    }
+
+    AudioHeader header;
+    header.size = static_cast<uint32_t>(size);
+    header.type = static_cast<uint32_t>(AudioMessageType::Pcm);
+    header.generation = generation;
+    header.sampleIndex = sampleIndex;
+    if (!sendAll(m_socket, reinterpret_cast<uint8_t const*>(&header), sizeof(header)) ||
+        !sendAll(m_socket, data, size)) {
+        error = "failed to send PCM";
+        close();
+        return false;
+    }
+    return true;
+}
+
+bool AudioIpcClient::sendControl(protocol::AudioMessageType type, uint32_t generation,
+                                 std::string& error) {
+    if (m_socket == INVALID_SOCKET) {
+        error = "audio IPC socket is closed";
+        return false;
+    }
+
+    AudioHeader header;
+    header.type = static_cast<uint32_t>(type);
+    header.generation = generation;
+    if (!sendAll(m_socket, reinterpret_cast<uint8_t const*>(&header), sizeof(header))) {
+        error = "failed to send audio control";
+        close();
+        return false;
+    }
+    return true;
+}
+
+bool AudioIpcClient::reset(uint32_t generation, std::string& error) {
+    if (!sendControl(AudioMessageType::Reset, generation, error)) return false;
+    geode::log::debug("Audio attempt reset to generation {}", generation);
+    return true;
+}
+
+bool AudioIpcClient::finish(std::string& error) {
+    if (!sendControl(AudioMessageType::Final, 0, error)) return false;
+    close();
+    return true;
+}
+
+bool AudioIpcClient::abort(std::string& error) {
+    if (!sendControl(AudioMessageType::Abort, 0, error)) return false;
+    close();
     return true;
 }
 

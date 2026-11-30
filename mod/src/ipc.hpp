@@ -31,6 +31,7 @@ struct StreamSettings {
     uint32_t audioSampleRate = 0;   // 0 disables the audio input
     uint32_t audioChannels = 0;
     uint16_t port = 27183;
+    uint16_t audioPort = 27184;
     uint64_t token = 0;
     std::string output;
 };
@@ -41,10 +42,9 @@ public:
 
     bool connect(StreamSettings const& settings, std::string& error);
     bool sendFrame(uint8_t const* data, size_t size, uint32_t index, std::string& error);
-    /// Sends interleaved float32 PCM belonging to `index`.
-    bool sendAudio(uint8_t const* data, size_t size, uint32_t index, std::string& error);
     /// Discards frames already sent, keeps the session open, and reads the new output ack.
-    bool discardAttempt(std::string& error);
+    /// `generation` must match the reset sent on the audio stream.
+    bool discardAttempt(uint32_t generation, std::string& error);
     /// Discards the whole session; the helper exits without writing a video.
     bool abort(std::string& error);
     /// Sends the explicit stop marker and waits for the helper's final status.
@@ -59,6 +59,30 @@ private:
 
     SocketHandle m_socket = static_cast<SocketHandle>(-1);
     std::string m_outputPath;
+};
+
+/// Dedicated PCM connection. It is deliberately independent of the video
+/// socket: glReadPixels / ffmpeg backpressure may stall video, but audio keeps
+/// streaming with its own sample clock.
+class AudioIpcClient {
+public:
+    ~AudioIpcClient();
+
+    bool connect(uint16_t port, uint64_t token, uint32_t sampleRate,
+                 uint32_t channels, std::string& error);
+    bool sendPcm(uint8_t const* data, size_t size, uint32_t generation,
+                 uint64_t sampleIndex, std::string& error);
+    bool reset(uint32_t generation, std::string& error);
+    bool finish(std::string& error);
+    bool abort(std::string& error);
+    void close();
+    bool connected() const;
+
+private:
+    bool sendControl(protocol::AudioMessageType type, uint32_t generation,
+                     std::string& error);
+
+    SocketHandle m_socket = static_cast<SocketHandle>(-1);
 };
 
 } // namespace vaapi_recorder

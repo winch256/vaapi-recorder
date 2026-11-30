@@ -13,6 +13,7 @@ struct LaunchInfo {
     std::string device;
     std::string output;
     uint16_t port = 0;
+    uint16_t audioPort = 0;
     uint64_t token = 0;
     uint32_t width = 0;
     uint32_t height = 0;

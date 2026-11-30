@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Protocol v7 self-test: stream synthetic RGBA frames and float PCM to the helper."""
+"""Protocol v8 self-test: synthetic RGBA video and float PCM on separate sockets."""
 
 import argparse
 import array
@@ -11,19 +11,24 @@ import sys
 import time
 
 MAGIC = 0x57415231
-VERSION = 7
+VERSION = 8
 CODEC_AV1 = 2
 FINAL_FRAME_INDEX = 0xFFFFFFFF
 RESET_FRAME_INDEX = 0xFFFFFFFE
 ABORT_FRAME_INDEX = 0xFFFFFFFD
 STATUS_MAGIC = 0x57415354
 VIDEO = 0
-AUDIO = 1
+PCM = 0
+AUDIO_RESET = 1
+AUDIO_FINAL = 2
+AUDIO_ABORT = 3
 # magic, version, token, width, height, fps, codec, quality, async depth,
 # b depth, gop, tile columns, tile rows, tile groups, flags, audio rate,
 # audio channels
 HANDSHAKE_FMT = "<IIQ" + "I" * 14
+AUDIO_HANDSHAKE_FMT = "<IIQII"  # magic, version, token, rate, channels
 FRAME_FMT = "<III"
+AUDIO_HEADER_FMT = "<IIIQ"  # size, type, generation, sample index
 ACK_FMT = "<B3sI1024s"
 FINAL_FMT = "<IB3sIiI256sI1024s"
 
@@ -59,8 +64,15 @@ def parse_tiles(value: str) -> tuple[int, int]:
     return int(columns), int(rows)
 
 
-def send_message(sock: socket.socket, kind: int, index: int, payload: bytes) -> None:
-    sock.sendall(struct.pack(FRAME_FMT, len(payload), index, kind) + payload)
+def send_video(sock: socket.socket, index: int, payload: bytes) -> None:
+    sock.sendall(struct.pack(FRAME_FMT, len(payload), index, VIDEO) + payload)
+
+
+def send_audio(sock: socket.socket, kind: int, generation: int,
+               sample_index: int, payload: bytes = b"") -> None:
+    sock.sendall(
+        struct.pack(AUDIO_HEADER_FMT, len(payload), kind, generation, sample_index) + payload
+    )
 
 
 def sine_pcm(rate: int, channels: int, start_sample: int, frames: int) -> bytes:
@@ -74,9 +86,20 @@ def sine_pcm(rate: int, channels: int, start_sample: int, frames: int) -> bytes:
     return samples.tobytes()
 
 
+def read_ack(sock: socket.socket, what: str) -> str:
+    accepted, _, path_length, path = struct.unpack(
+        ACK_FMT, recv_exact(sock, struct.calcsize(ACK_FMT))
+    )
+    if accepted != 1:
+        raise SystemExit(f"helper rejected the {what} handshake")
+    return path[:path_length].decode("utf-8", "replace")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=27183)
+    parser.add_argument("--audio-port", type=int, default=None,
+                        help="defaults to --port + 1")
     parser.add_argument("--token", type=int, default=123456789)
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=360)
@@ -96,8 +119,12 @@ def main() -> None:
         help="send video only (audio rate/channels become 0 in the handshake)",
     )
     parser.add_argument(
+        "--audio-lead", action="store_true",
+        help="send the entire PCM stream before any video, simulating a video stall",
+    )
+    parser.add_argument(
         "--reset-after", type=int, action="append", default=[],
-        help="after this many frames in an attempt, discard it and keep streaming (repeatable)",
+        help="after this many frames in an attempt, discard both streams (repeatable)",
     )
     parser.add_argument(
         "--abort", action="store_true",
@@ -105,6 +132,10 @@ def main() -> None:
     )
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
+
+    audio_port = args.audio_port if args.audio_port is not None else args.port + 1
+    if args.audio_lead and args.reset_after:
+        raise SystemExit("--audio-lead cannot be combined with --reset-after")
 
     audio_enabled = not args.no_audio
     audio_rate = args.audio_rate if audio_enabled else 0
@@ -137,27 +168,55 @@ def main() -> None:
     )
     assert len(handshake) == 72, len(handshake)
     assert struct.calcsize(FRAME_FMT) == 12
+    assert struct.calcsize(AUDIO_HEADER_FMT) == 20
     path = args.output.encode("utf-8")
 
     sock = connect_with_retry(args.port)
     sock.sendall(handshake)
     sock.sendall(struct.pack("<I", len(path)) + path)
+    actual_path = read_ack(sock, "video")
 
-    ack_bytes = recv_exact(sock, struct.calcsize(ACK_FMT))
-    accepted, _, path_length, ack_path = struct.unpack(ACK_FMT, ack_bytes)
-    if accepted != 1:
-        raise SystemExit("helper rejected the handshake")
-    actual_path = ack_path[:path_length].decode("utf-8", "replace")
-    print(f"audio: {audio_rate} Hz / {audio_channels} ch" if audio_enabled else "audio: disabled")
+    audio_sock = None
+    if audio_enabled:
+        audio_sock = connect_with_retry(audio_port)
+        audio_handshake = struct.pack(
+            AUDIO_HANDSHAKE_FMT, MAGIC, VERSION, args.token, audio_rate, audio_channels
+        )
+        assert len(audio_handshake) == 24, len(audio_handshake)
+        audio_sock.sendall(audio_handshake)
+        read_ack(audio_sock, "audio")
+    print(
+        f"audio: {audio_rate} Hz / {audio_channels} ch on port {audio_port}"
+        if audio_enabled else "audio: disabled"
+    )
 
     row = bytearray(args.width * 4)
     frame = bytearray(args.width * args.height * 4)
     send_failed = False
     index = 0
+    generation = 0
     audio_samples = 0
+    total_samples = args.frames * audio_rate // args.fps if audio_enabled else 0
+
+    def emit_audio(count: int) -> None:
+        nonlocal audio_samples
+        if not audio_enabled or count <= 0:
+            return
+        pcm = sine_pcm(audio_rate, audio_channels, audio_samples, count)
+        send_audio(audio_sock, PCM, generation, audio_samples, pcm)
+        audio_samples += count
+
+    if args.audio_lead:
+        # Push the whole soundtrack first. The helper must accept it without
+        # requiring audio.index to match any video frame.
+        remaining = total_samples
+        while remaining > 0:
+            chunk = min(remaining, 4096)
+            emit_audio(chunk)
+            remaining -= chunk
+        print(f"audio leading video by {total_samples} samples")
 
     for n in range(args.frames):
-        # A bright marker moves horizontally so orientation/motion is easy to check.
         marker = (index * 4) % args.width
         for x in range(args.width):
             value = 255 if abs(x - marker) < 8 else 40
@@ -167,14 +226,10 @@ def main() -> None:
             frame[start : start + len(row)] = row
 
         try:
-            if audio_enabled:
+            if audio_enabled and not args.audio_lead:
                 target = (index + 1) * audio_rate // args.fps
-                wanted = target - audio_samples
-                if wanted > 0:
-                    pcm = sine_pcm(audio_rate, audio_channels, audio_samples, wanted)
-                    send_message(sock, AUDIO, index, pcm)
-                    audio_samples = target
-            send_message(sock, VIDEO, index, bytes(frame))
+                emit_audio(target - audio_samples)
+            send_video(sock, index, bytes(frame))
         except OSError as exc:
             print(f"frame send failed after {n + 1} frames: {exc}")
             send_failed = True
@@ -182,13 +237,14 @@ def main() -> None:
 
         if n + 1 in args.reset_after:
             try:
-                send_message(sock, VIDEO, RESET_FRAME_INDEX, b"")
-                reset_ack = recv_exact(sock, struct.calcsize(ACK_FMT))
-                reset_accepted, _, reset_length, reset_path = struct.unpack(ACK_FMT, reset_ack)
-                if reset_accepted != 1:
-                    raise SystemExit("helper rejected the discard request")
-                actual_path = reset_path[:reset_length].decode("utf-8", "replace")
-                print(f"discarded {n + 1} frames; continuing at {actual_path}")
+                generation += 1
+                send_video(sock, RESET_FRAME_INDEX, struct.pack("<I", generation))
+                if audio_enabled:
+                    send_audio(audio_sock, AUDIO_RESET, generation, 0)
+                actual_path = read_ack(sock, "discard")
+                print(
+                    f"discarded {n + 1} frames; continuing generation {generation} at {actual_path}"
+                )
                 index = 0
                 audio_samples = 0
             except OSError as exc:
@@ -199,19 +255,26 @@ def main() -> None:
             index += 1
 
     if args.abort:
-        if not send_failed:
-            send_message(sock, VIDEO, ABORT_FRAME_INDEX, b"")
+        try:
+            if not send_failed:
+                send_video(sock, ABORT_FRAME_INDEX, b"")
+            if audio_enabled and audio_sock is not None:
+                send_audio(audio_sock, AUDIO_ABORT, generation, 0)
+        except OSError:
+            pass
         print(f"abort requested; no video should be written to {actual_path}")
         sock.close()
+        if audio_sock is not None:
+            audio_sock.close()
         return
 
-    # Explicit stop marker; if ffmpeg already died the helper still replies
-    # with a failed FinalStatus, so try to read it in either case.
-    if not send_failed:
-        try:
-            send_message(sock, VIDEO, FINAL_FRAME_INDEX, b"")
-        except OSError as exc:
-            print(f"stop marker send failed: {exc}")
+    try:
+        if not send_failed:
+            send_video(sock, FINAL_FRAME_INDEX, b"")
+        if audio_enabled and audio_sock is not None:
+            send_audio(audio_sock, AUDIO_FINAL, generation, audio_samples)
+    except OSError as exc:
+        print(f"final marker send failed: {exc}")
 
     final_bytes = recv_exact(sock, struct.calcsize(FINAL_FMT))
     magic, ok, _, frames, ffmpeg_exit, reason_length, reason, path_length, final_path_bytes = (
@@ -220,6 +283,8 @@ def main() -> None:
     if magic != STATUS_MAGIC:
         raise SystemExit(f"invalid final status magic: {magic:#x}")
     sock.close()
+    if audio_sock is not None:
+        audio_sock.close()
 
     final_path = final_path_bytes[:path_length].decode("utf-8", "replace") if path_length else ""
     print(f"acknowledged output: {actual_path}")
