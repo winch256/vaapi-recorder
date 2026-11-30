@@ -131,7 +131,7 @@ With GD running in the bottle, start a recording and check:
 * The level info screen shows a small **REC** button in the top-left corner, below the back button, without covering level stats or play controls.
 * Stopping produces an in-game "Recording saved: <filename>" notice with the path from `FinalStatus` (not just the earlier ack).
 * `status.json` says `"ok": true`, the MP4 probes as AV1 plus FLAC, and playback contains both picture and game audio.
-* Changing **CQP Quality**, **Async Depth**, **B-frame Depth**, **Keyframe Interval**, **Tile Layout**, or **Record Game Audio** in the Geode settings menu changes the next recording's helper log.
+* Changing **CQP Quality**, **Async Depth**, **B-frame Depth**, **Keyframe Interval**, **Tile Layout**, or **Record Game Audio** in the Geode settings menu changes the next recording's helper log. Changing **Automatic Stop** or **Extra Seconds After Level End** changes when the Geode log reports the automatic stop.
 * No orphan helper remains after GD exits.
 
 ## 5. In-game capture
@@ -141,6 +141,9 @@ With GD running in the bottle, start a recording and check:
 * Die and respawn during a recording. Confirm the helper log shows a discard, the IPC worker continues without a new helper process, no partial MP4 appears in the output directory, and the final video contains only the attempt after the last respawn.
 * Leave a level while recording (pause → exit). Confirm the "footage discarded" notice, the helper log shows `recording aborted`, and no new MP4 or `.status.json` appears in the output directory.
 * Finish the level (or quit) to stop; verify output duration and frame rate. With **Force High TPS** on, the preview should run at normal speed (not a quarter-speed slow motion) and the final video/audio duration should match the attempt. Time warp can still intentionally change wall-clock duration.
+* With **Automatic Stop** set to **Delay + music end**, complete a level whose song is still playing on the results screen. Confirm the Geode log shows `Auto-stop waiting for background music to stop at ...` and later `Auto-stop at ...: background music stopped`; the recording must continue past `endscreen-seconds` until the song stops. Pressing the stop keybind or exiting the level while waiting must still finalize or discard normally.
+* Repeat with a level whose song has already finished (or no song). Confirm recording stops at `endscreen-seconds`. The level-complete fanfare is a sound effect, not the music channel, so this mode does not wait for it in that case.
+* Switch **Automatic Stop** to **Fixed delay** and confirm the old behavior: recording stops after `endscreen-seconds` even while music is still playing.
 * Play music/effects while recording; confirm the final MP4 has audible stereo audio in sync after a reset. There must be no constant offset from helper startup: the first sound in the file belongs to the first captured frame, not to the menu/startup delay. Disable **Record Game Audio** and confirm the next file has no audio stream.
 * Repeat with **Force High TPS** enabled. The on-screen preview must move at normal speed, the Geode final `Frame handoff` line must show `dropped 0` for audio under a normal load, and the final audio must not skip or run ahead of the video. Toggle the setting off and compare duration/sync.
 * Verify aspect ratio at the game's native frame size and with `Match Game Resolution` disabled.

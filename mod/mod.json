@@ -5,7 +5,7 @@
   },
   "id": "wing.vaapi-recorder",
   "name": "VAAPI Recorder",
-  "version": "v0.8.0",
+  "version": "v0.9.0",
   "developer": "wing",
   "description": "Records Geometry Dash on Wine with a native AV1 VAAPI helper and optional FMOD audio capture.",
   "tags": ["utility", "performance"],
@@ -53,9 +53,17 @@
     "endscreen-seconds": {
       "type": "float",
       "name": "Extra Seconds After Level End",
+      "description": "Minimum wait after level end before the automatic stop is considered. In Delay + music end mode, recording continues until the background music channel stops as well.",
       "default": 3.4,
       "min": 0.0,
       "max": 30.0
+    },
+    "auto-stop-mode": {
+      "type": "string",
+      "name": "Automatic Stop",
+      "description": "Fixed delay stops after Extra Seconds After Level End. Delay + music end also waits until Geometry Dash's background music channel has stopped playing.",
+      "default": "Delay + music end",
+      "one-of": ["Fixed delay", "Delay + music end"]
     },
     "frame-queue-depth": {
       "type": "int",

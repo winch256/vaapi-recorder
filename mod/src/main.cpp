@@ -5,6 +5,7 @@
 #include <Geode/loader/SettingV3.hpp>
 #include <Geode/binding/ButtonSprite.hpp>
 #include <Geode/binding/CCMenuItemSpriteExtra.hpp>
+#include <Geode/binding/FMODAudioEngine.hpp>
 #include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/LevelInfoLayer.hpp>
@@ -101,6 +102,9 @@ bool g_popupShown = false;
 bool g_capturing = false;
 bool g_pendingRecord = false;
 bool g_diedWhileRecording = false;
+bool g_autoStopOnMusic = false;
+bool g_waitingForMusic = false;
+bool g_musicQueryWarned = false;
 constexpr int kRecordMenuTag = 0x52454331; // "RECP"
 float g_totalTime = 0.f;
 float g_afterEndTimer = 0.f;
@@ -111,6 +115,29 @@ float g_lastFrameTime = 0.f;
 double g_tpsAccumulator = 0.0;
 constexpr float kForcedTick = 1.f / 240.f;
 constexpr int kMaxForcedTicksPerFrame = 32;
+
+bool isBackgroundMusicPlaying() {
+    auto* engine = FMODAudioEngine::sharedEngine();
+    if (!engine || !engine->m_backgroundMusicChannel) {
+        if (!g_musicQueryWarned) {
+            g_musicQueryWarned = true;
+            log::warn("Music-end stop: background music channel unavailable; using the fixed delay");
+        }
+        return false;
+    }
+
+    bool playing = false;
+    auto result = engine->m_backgroundMusicChannel->isPlaying(&playing);
+    if (result != FMOD_OK) {
+        if (!g_musicQueryWarned) {
+            g_musicQueryWarned = true;
+            log::warn("Music-end stop: isPlaying failed ({}); using the fixed delay",
+                      static_cast<int>(result));
+        }
+        return false;
+    }
+    return playing;
+}
 
 void applyWinSize() {
     if (!g_sizeApplied || g_newDesignResolution.width <= 0 || g_newDesignResolution.height <= 0) return;
@@ -151,6 +178,8 @@ void resetCaptureTiming() {
     g_extraTime = 0.f;
     g_lastFrameTime = 0.f;
     g_tpsAccumulator = 0.0;
+    g_waitingForMusic = false;
+    g_musicQueryWarned = false;
 }
 
 void startRecording() {
@@ -164,6 +193,7 @@ void startRecording() {
 
     resetCaptureTiming();
     g_diedWhileRecording = false;
+    g_autoStopOnMusic = stringSetting("auto-stop-mode") == "Delay + music end";
 
     auto* view = cocos2d::CCEGLView::sharedOpenGLView();
 
@@ -392,10 +422,21 @@ class $modify(GameLayerHook, GJBaseGameLayer) {
         float endscreen = static_cast<float>(doubleSetting("endscreen-seconds"));
         if (g_levelDone) {
             if (g_afterEndTimer > endscreen && !g_popupShown) {
-                g_popupShown = true;
-                stopRecording();
-                GJBaseGameLayer::update(dt);
-                return;
+                if (!g_autoStopOnMusic || !isBackgroundMusicPlaying()) {
+                    g_popupShown = true;
+                    if (g_autoStopOnMusic) {
+                        log::info("Auto-stop at {:.2f}s after level end: background music stopped",
+                                  g_afterEndTimer);
+                    }
+                    stopRecording();
+                    GJBaseGameLayer::update(dt);
+                    return;
+                }
+                if (!g_waitingForMusic) {
+                    g_waitingForMusic = true;
+                    log::info("Auto-stop waiting for background music to stop at {:.2f}s",
+                              g_afterEndTimer);
+                }
             }
             g_afterEndTimer += dt;
         }
