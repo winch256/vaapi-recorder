@@ -46,14 +46,16 @@ results from Phases 0-3; do not start them just because they are listed.
 - [x] Add temporary/permanent capture timing instrumentation: render, readback,
       queue reserve/publish, socket send, and finalize wall time. Log p50/p95 per
       session behind a debug flag (`debug-timing`).
-- [ ] Record baseline numbers at 1080p/60 with queue depth 1/3/8 and audio on/off:
+- [x] Record baseline numbers at 1080p/60 with queue depth 1/3/8 and audio on/off:
       `Frame handoff: sent ... captured ... duplicated ... dropped ...`, ring peak,
       dropped audio, and main-thread stall per frame.
-      *Helper-side 1080p/60 audio on/off is measured; in-game queue-depth rows
-      are still pending (see `docs/BASELINE.md`).*
-- [ ] Record baseline startup latency and the worst-case main-thread block from
-      `Recorder::start()`. *Helper startup is measured; the in-game mod-side
-      startup rows are still pending.*
+      *Six in-game takes measured 2026-12-03; `frame` p50/p95 is 1.66–1.79 /
+      2.30 ms across all rows with `duplicated 0`, `dropped 0`, and audio
+      `dropped 0` (see `docs/BASELINE.md`).*
+- [x] Record baseline startup latency and the worst-case main-thread block from
+      `Recorder::start()`. *Worst observed in-game `startup total` is 104.82 ms
+      (queue 1, audio on, cold helper/FFmpeg); `video connect` dominates at
+      54.5–60.4 ms.*
 - [x] Run the existing verification matrix in `TESTING.md` sections 2-3 and note
       every observed failure or artifact. *9/9 pass in the Bottles sandbox; see
       `docs/BASELINE.md`.*
@@ -65,9 +67,8 @@ results from Phases 0-3; do not start them just because they are listed.
 
 ### Baseline
 
-The table of record is `docs/BASELINE.md`. Phase 0 is not fully closed until the
-in-game mod-side rows in that file are filled in. Every later phase must name
-which number it improves or which failure it removes.
+The table of record is `docs/BASELINE.md`, including the in-game mod-side rows.
+Every later phase must name which number it improves or which failure it removes.
 
 ## Phase 1 — Helper session lifecycle and commit semantics
 

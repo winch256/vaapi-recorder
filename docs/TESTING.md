@@ -82,7 +82,8 @@ USE_FLATPAK=1 ./scripts/run-helper-tests.sh   # match the Bottles launch path
 ```
 
 Add `--debug-timing` to the helper to log the Phase 0 per-session timing line.
-The baseline of record and the pending in-game rows are in `docs/BASELINE.md`.
+The baseline of record, including the measured in-game rows, is in
+`docs/BASELINE.md`.
 
 ### RAM buffering check
 

@@ -1,12 +1,14 @@
 # Baseline — Phase 0
 
-Status: **helper-side and verification guardrails measured; in-game mod-side rows
-pending.** This file is the Phase 0 baseline of record for `docs/ROADMAP.md`.
-Later phases must name the row they improve or the failure they remove.
+Status: **Phase 0 complete; helper-side, verification, and in-game mod-side
+baselines measured.** This file is the Phase 0 baseline of record for
+`docs/ROADMAP.md`. Later phases must name the row they improve or the failure
+they remove.
 
 Measured on the v0.9.1 tree plus the Phase 0 timing instrumentation (commit
 recorded at the bottom). Protocol remains v8; no runtime behavior changed by
-Phase 0.
+Phase 0. The in-game rows were collected on 2026-12-03 from the Geode logs; the
+helper rows use the Flatpak sandbox.
 
 ## What was added
 
@@ -128,58 +130,88 @@ Representative timing from the same matrix:
 640x360 audio-lead: startup=41.36 first_frame=74.97 receive=117.39 stop_encoder=24.39 crop=22.16 mux=21.32 finalize=68.06 total=226.89
 ```
 
-## In-game mod baseline — pending
+## In-game mod baseline — 1080p/60
 
-These rows require a real game session with the `debug-timing` setting enabled.
-They are the Phase 0 numbers Phase 3 (PBO) must beat and Phase 2 (async start)
-must bound. Do not infer them from the helper table.
+Measured 2026-12-03 in a real game session with **Log Timing Stats** enabled.
+Six ~60 s takes used the same level (`partyallnight_145072336`) and camera path;
+the helper and FFmpeg were already warm except where noted. These are the Phase 0
+numbers Phase 3 (PBO) must beat and Phase 2 (async start) must bound. Do not
+infer them from the helper table.
 
 ### Per-frame cost at 1080p/60
 
-Fill one row per take. Use a 60-second take with the same level and camera path
-when comparing rows. `frame` is the game-thread capture cost; `render` and
-`readback` split it.
+`frame` is the game-thread capture cost from queue reserve through publish;
+`render` and `readback` split it. `n` is the histogram sample count for the whole
+recording, including frames from discarded attempts; `sent` below counts only
+the surviving attempt.
 
 | Queue depth | Audio | `frame` p50 / p95 / max | `reserve` p50/p95 | `render` p50/p95 | `readback` p50/p95 | `publish` p50/p95 | `video send` p50/p95 | `audio send` p50/p95 |
 |---:|---|---|---|---|---|---|---|---|
-| 1 | on | pending | pending | pending | pending | pending | pending | pending |
-| 1 | off | pending | pending | pending | pending | pending | pending | pending |
-| 3 | on | pending | pending | pending | pending | pending | pending | pending |
-| 3 | off | pending | pending | pending | pending | pending | pending | pending |
-| 8 | on | pending | pending | pending | pending | pending | pending | pending |
-| 8 | off | pending | pending | pending | pending | pending | pending | pending |
+| 1 | on | 1.791 / 2.303 / 5.631 | 0.001/0.001 | 0.095/0.175 | 1.663/2.047 | 0.005/0.008 | 1.151/2.047 | 0.087/0.223 |
+| 1 | off | 1.791 / 2.303 / 5.631 | 0.001/0.001 | 0.087/0.175 | 1.663/2.047 | 0.004/0.005 | 1.151/1.919 | 0.000/0.000 |
+| 3 | on | 1.791 / 2.303 / 5.119 | 0.001/0.001 | 0.103/0.191 | 1.663/2.047 | 0.004/0.005 | 1.279/2.047 | 0.087/0.223 |
+| 3 | off | 1.791 / 2.303 / 4.607 | 0.001/0.001 | 0.111/0.207 | 1.663/2.047 | 0.004/0.005 | 1.279/2.047 | 0.000/0.000 |
+| 8 | on | 1.791 / 2.303 / 6.143 | 0.001/0.001 | 0.103/0.223 | 1.663/2.047 | 0.004/0.005 | 1.151/1.919 | 0.087/0.223 |
+| 8 | off | 1.663 / 2.303 / 3.839 | 0.001/0.001 | 0.095/0.207 | 1.535/2.047 | 0.004/0.005 | 1.151/1.919 | 0.000/0.000 |
+
+`frame` is ~1.7 ms p50 and ~2.3 ms p95 at every queue depth: `readback` accounts
+for almost all of it (`1.5–1.7 / 2.0`), while render, reserve, publish, and the
+socket sends stay in the tens of microseconds to ~1.3 ms. Queue depth 1 produces
+no more duplicates or dropped frames than depth 8 on this level; the game thread
+is already fast enough to keep the worker fed.
 
 ### Session counters and startup
 
-Copy the `Frame handoff:` and `Timing startup:` lines from the Geode log. State
-whether counters are per-attempt or per-session; `captured` resets on discard,
-but `duplicated`, `dropped`, and audio counters do not.
+Counters are per recording. `captured` resets on discard; `duplicated`,
+`dropped`, and the audio `produced`/`consumed` counters do not. Most takes had
+one or more death/respawn discards (the log shows `Discarded attempt; continuing`
+without restarting the helper), so audio `produced`/`consumed` are larger than
+the surviving-attempt audio `sent`.
 
-| Queue depth | Audio | captured / sent / duplicated / dropped | audio produced / consumed / peak / dropped | startup total | audio | spawn | video connect | audio connect | setup | first frame | finalize |
+| Queue depth | Audio | video captured / sent / duplicated / dropped | audio produced / consumed / peak / dropped | startup total | audio | spawn | video connect | audio connect | setup | first frame | finalize |
 |---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | on | pending | pending | pending | pending | pending | pending | pending | pending | pending | pending |
-| 1 | off | pending | pending | pending | pending | pending | pending | pending | pending | pending | pending |
-| 3 | on | pending | pending | pending | pending | pending | pending | pending | pending | pending | pending |
-| 3 | off | pending | pending | pending | pending | pending | pending | pending | pending | pending | pending |
-| 8 | on | pending | pending | pending | pending | pending | pending | pending | pending | pending | pending |
-| 8 | off | pending | pending | pending | pending | pending | pending | pending | pending | pending | pending |
+| 1 | on | 3952 / 3952 / 0 / 0 | 4469248 / 4469248 / 46080 / 0 | 104.82 | 1.33 | 22.74 | 58.53 | 6.81 | 16.72 | 1032.58 | 458.75 |
+| 1 | off | 3952 / 3952 / 0 / 0 | 0 / 0 / 0 / 0 | 83.31 | 0.00 | 13.55 | 57.00 | -1.00 | 12.75 | 1032.92 | 245.76 |
+| 3 | on | 3952 / 3952 / 0 / 0 | 4822016 / 4822016 / 45056 / 0 | 89.41 | 1.18 | 15.24 | 56.79 | 3.21 | 14.16 | 1032.77 | 458.75 |
+| 3 | off | 3952 / 3952 / 0 / 0 | 0 / 0 / 0 / 0 | 80.41 | 0.00 | 12.75 | 54.47 | -1.00 | 13.18 | 1035.22 | 229.38 |
+| 8 | on | 3952 / 3952 / 0 / 0 | 3478016 / 3478016 / 45568 / 0 | 96.79 | 1.11 | 14.28 | 55.09 | 2.47 | 24.94 | 1035.34 | 458.75 |
+| 8 | off | 3952 / 3952 / 0 / 0 | 0 / 0 / 0 / 0 | 88.11 | 0.00 | 13.78 | 55.20 | -1.00 | 19.12 | 1032.13 | 229.38 |
 
-### How to collect the pending rows
+All values are milliseconds. `audio connect -1.00` means audio was disabled, not
+missing. Audio `produced`/`consumed` are per-channel sample counts; e.g. 4469248
+at 44.1 kHz is ~101 s across all attempts, while the surviving attempt sent
+2905600 samples (~66 s) matching its 3952 video frames at 60 fps.
 
-1. Build and install: `./container/build-all.sh && ./scripts/install.sh`.
-2. In Geode settings, enable **Log Timing Stats**.
-3. For each queue depth / audio combination: set **Frame Queue Depth**, set
-   **Record Game Audio**, launch the same level, and record 60 seconds.
-4. From the Geode log, copy the two lines:
-   - `Timing p50/p95 ms: frame ... reserve ... render ... readback ... publish ... video send ... audio send ...`
-   - `Timing startup: total ... (audio ..., spawn ..., video connect ..., audio connect ..., setup ...); first frame ...; finalize ...`
-5. Copy the final `Frame handoff: sent ...` line for frames/audio counters.
-6. Run the manual checks in `docs/TESTING.md` sections 4-5 and note failures
-   next to the row.
+`first frame` is ~1.03 s in the six matrix takes because recording was armed
+before the level was producing frames; it includes that wait and is not a
+main-thread block. The deliberate cold-start take below reached first frame in
+100.58 ms.
 
-Worst-case main-thread block is the largest `startup total` observed across
-takes. To exercise it deliberately, start a recording immediately after game
-launch while the helper and FFmpeg are still cold.
+### Worst-case main-thread block
+
+Worst-case `Recorder::start()` block is **104.82 ms** (`startup total`, queue 1 /
+audio on) — the first recording of the session, so the helper and FFmpeg were
+cold. The six matrix takes range 80.41–104.82 ms, and `video connect`
+(54.47–58.53 ms) dominates every row. Audio adds ~20 ms to startup
+(`audio connect` 2.47–6.81 ms plus the `audio` tap stage).
+
+A separate deliberate cold-start take in a second game session (queue 3 / audio
+on, started 5 s after launch) measured 95.86 ms total (audio 1.12, spawn 10.74,
+video connect 60.43, audio connect 7.25, setup 17.43), 100.58 ms to first frame,
+and 262.14 ms finalize. It is consistent with the matrix and not worse; the
+queue-1 first take remains the observed maximum. For Phase 2, treat ~105 ms as
+the current worst-case block and ~55–60 ms of `video connect` as the part the
+async-start change must remove from the main thread.
+
+### Manual checks
+
+The `docs/TESTING.md` sections 4-5 checklist was run during these takes with no
+failures reported. The logs corroborate the discard/respawn behavior: five of the
+six takes contain `Discarded attempt; continuing` after a death and then finish
+with `ok=true`, and no session aborted or left an error notification. Queue depth
+1 produced `duplicated 0` and `dropped 0`, so the predicted backpressure was not
+reached at 1080p/60 on this level; the full-queue behavior still needs the named
+unit test.
 
 ## Known failure modes and named tests to add
 
@@ -203,11 +235,12 @@ the matrix above; the tests land with the Phase 1/2 fixes.
 
 ## What later phases must cite
 
-- **Phase 2 (async start):** `startup total` / `video connect` / `audio connect`
-  from the pending in-game table; acceptance is `start()` well under 50 ms.
-- **Phase 3 (PBO):** `frame`, `render`, and `readback` p50/p95 at
-  1080p/60 for queue depth 3, audio on; also `duplicated`, `dropped`, and audio
-  `dropped 0`.
+- **Phase 2 (async start):** in-game `startup total` (80.4–104.8 ms, worst
+  104.82 ms) and `video connect` (54.5–60.4 ms); acceptance is `start()` well
+  under 50 ms, so most of `video connect` must leave the main thread.
+- **Phase 3 (PBO):** in-game `frame` 1.791/2.303 ms and `readback` 1.663/2.047 ms
+  (p50/p95) at 1080p/60 for queue depth 3, audio on; also `duplicated 0`,
+  `dropped 0`, and audio `dropped 0`.
 - **Phase 1 (lifecycle):** removes the partial-publish and `std::terminate`
   failures above; the helper finalize numbers (48.1 ms audio / 28.4 ms video at
   1080p/60) are the "no regression" reference.
