@@ -1,0 +1,356 @@
+# VAAPI Recorder — Ordered Roadmap
+
+Status: **proposed**, based on v0.9.1 / protocol v8.
+
+This is the execution plan for hardening and improving the recorder. It supersedes
+the informal "next steps" list in `ARCHITECTURE.md` and `PLAN.md`; keep those as
+design/behavior references.
+
+## Guiding principles
+
+1. **Correctness before performance.** A take that is lost, truncated, or hangs the
+   game is worse than a take that is slow.
+2. **Measure before rewriting.** Transport, encoder, and capture-pipeline rewrites
+   need baseline numbers first.
+3. **No unbounded waits.** Every network wait, process wait, and finalization step
+   gets a timeout and a defined failure outcome.
+4. **Commit explicitly.** A recording is published only after an explicit `FINAL`
+   with matching frame/sample counts. Socket EOF is an abort, never a partial file.
+5. **One source of truth.** Settings travel in the handshake; the command line is
+   bootstrap only. The mod and helper must agree on a protocol version.
+6. **Small, testable phases.** Add the regression test in the same phase as the fix.
+
+## Phase summary
+
+| Phase | Focus | Unblocks | Indicative effort |
+|---|---|---|---:|
+| 0 | Baseline and guardrails | Everything | 0.5-1 day |
+| 1 | Helper session lifecycle and commit semantics | Correctness | 2-4 days |
+| 2 | Mod session state machine and async start | Correctness/UX | 2-3 days |
+| 3 | PBO async readback | Performance | 3-5 days |
+| 4 | Startup/transport hardening (gated) | Robustness/portability | 2-4 days |
+| 5 | Encoder/mux consolidation (gated) | Simplicity/throughput | 3-6 days |
+| 6 | Portable core, tests, observability (continuous) | Confidence | ongoing |
+
+Phases 1-3 are the recommended path. Phases 4-5 are gated on the measurements and
+results from Phases 0-3; do not start them just because they are listed.
+
+## Phase 0 — Baseline and guardrails
+
+**Goal:** know the current numbers and failure modes before changing behavior.
+
+### Tasks
+
+- [ ] Tag or branch the current v0.9.1 state so every phase can be compared.
+- [ ] Add temporary/permanent capture timing instrumentation: render, readback,
+      queue reserve/publish, socket send, and finalize wall time. Log p50/p95 per
+      session behind a debug flag.
+- [ ] Record baseline numbers at 1080p/60 with queue depth 1/3/8 and audio on/off:
+      `Frame handoff: sent ... captured ... duplicated ... dropped ...`, ring peak,
+      dropped audio, and main-thread stall per frame.
+- [ ] Record baseline startup latency and the worst-case main-thread block from
+      `Recorder::start()`.
+- [ ] Run the existing verification matrix in `TESTING.md` sections 2-3 and note
+      every observed failure or artifact.
+- [ ] Turn known risky behaviors into named tests-to-add (see Phase 1/2 lists):
+      EOF without FINAL, hung client, discard-path failure, overlapping start,
+      full queue, audio-only lead, abort before audio connects.
+
+### Acceptance
+
+- Baseline table is checked in (append it to this file or a `docs/BASELINE.md`).
+- Every later phase names which number it improves or which failure it removes.
+
+## Phase 1 — Helper session lifecycle and commit semantics
+
+**Goal:** make the helper's outcome deterministic and impossible to leave a partial
+file, an orphan, or a `std::terminate`.
+
+### Current defects this removes
+
+- After `audioThread` starts, several discard-handler error paths `return` while the
+  thread is still joinable (`helper/src/main.cpp` reset/restart blocks) — a
+  `std::thread` destructor calls `std::terminate`.
+- A video-only session that loses its socket falls through the read loop without
+  setting `failed`, then finalizes and can publish a partial MP4. Audio-enabled
+  sessions are saved only because `audioReader` marks failure on EOF.
+- Startup waits are bounded (20 s per socket) but post-handshake reads,
+  `waitForEncoder`, and the mux `waitpid` are not.
+- Temp-file/status cleanup is spread across many `return` paths.
+
+### Tasks
+
+- [ ] Introduce a `Session` RAII object in the helper owning: video/audio sockets,
+      `audioThread`, `EncoderProcess`, `RamAttempt`, `SharedAudioState`, planned
+      output/status paths. One destructor performs deterministic teardown.
+- [ ] Replace `failed` flags with an `Outcome` enum:
+      `Completed`, `AbortedByClient`, `StreamError`, `EncoderError`, `Canceled`.
+- [ ] **Commit rule:** publish only on `Completed`, which requires an explicit
+      `FINAL`, a successful encoder exit, and matching counts. EOF, partial reads,
+      watchdog expiry, and signals map to abort/no-publish.
+- [ ] Protocol v9 (see "Protocol changes" below): `FINAL` carries the expected video
+      frame count and audio sample count; audio `FINAL` carries its sample index.
+      The helper validates them against what it received/buffered.
+- [ ] Add a post-connection watchdog:
+      - `SO_RCVTIMEO` on video and audio sockets.
+      - Liveness timestamp updated by each frame/control/PCM message.
+      - Abort after a configurable quiet period; disable/extend it while ffmpeg is
+        still finalizing after `FINAL`.
+- [ ] Bound process waits: `waitpid` with timeout then `SIGKILL`; handle `SIGTERM`
+      and `SIGINT` by aborting cleanly and removing `/dev/shm` artifacts.
+- [ ] Ensure every diagnostic/status write follows the existing "no artifacts for an
+      explicit abort" rule; centralize it in the `Session` teardown.
+- [ ] Extend `scripts/helper-selftest.py` with cases:
+      - `--drop-without-final` (video-only and audio-enabled): no MP4/status/log.
+      - `--kill-after N`: client disappears mid-stream; no publish, no orphan.
+      - `--hung-client`: connect/handshake, then stop reading; helper aborts within
+        the watchdog window.
+      - `--final-count-mismatch`: helper rejects and publishes nothing.
+      - reset-path failure coverage (simulate helper-side restart failure if
+        practical; otherwise unit-test the outcome mapping).
+- [ ] Add `scripts/run-helper-tests.sh` to run the full matrix with fresh output
+      paths and assert no leftover `/dev/shm/vaapi-recorder-*` files.
+
+### Acceptance
+
+- No `std::terminate` on any error path; all threads joined on every exit.
+- No partial MP4 or `.status.json` for EOF/abort/watchdog cases, with or without
+  audio.
+- Count mismatch is rejected, never silently accepted.
+- A hung client is cleaned up within the configured timeout.
+- Full self-test matrix (old + new cases) passes.
+
+## Phase 2 — Mod session state machine and async start
+
+**Goal:** never block the game thread on helper startup, and never allow two
+sessions to overlap ambiguously.
+
+### Current defects this removes
+
+- `Recorder::start()` calls `spawnHelper` plus two blocking `connectLoopback`
+  retry loops (400 x 25 ms each) on the game thread; worst case ~20 s of freeze.
+- `stop()` clears `m_recording` while workers are still finalizing, so a new start
+  can overlap the previous helper and output path.
+- Detached threads plus `g_*` globals make lifecycle and testability fragile.
+- `GJBaseGameLayer::update` calls `getSettingValue` for `fps` and
+  `endscreen-seconds` every frame while recording.
+
+### Tasks
+
+- [ ] Add an explicit `RecorderState`:
+      `Idle -> Starting -> Recording -> Finalizing -> Idle`, plus `Aborting`.
+- [ ] Replace detached workers with owned `std::jthread` handles (or a
+      `Recorder::Session` object with `join()`); join on stop/abort/destructor.
+- [ ] Split `start()` into:
+      - main-thread preparation: validate `PlayLayer`, snapshot settings, start
+        `AudioCapture`, create FBO/projection delegate;
+      - background preparation: spawn helper, connect video/audio, handshake, ack.
+      Capture is gated on `Recording`, so no frames are produced before the helper
+      is ready.
+- [ ] `startRecording()` becomes non-blocking: it requests a start, shows
+      "Starting recording..." and transitions on the worker result. Notify on
+      failure with the helper's message.
+- [ ] Prevent overlap: expose `isBusy()`; reject or queue exactly one pending start
+      while `Finalizing`; never reuse a session's port/output before it is idle.
+- [ ] Replace per-frame `getSettingValue` calls with a cached
+      `SessionConfig` snapshot; keep auto-stop fields in the same snapshot.
+- [ ] Minimal spawn hardening now (full transport work in Phase 4): quote arguments
+      or write a bootstrap file so paths with spaces and shell metacharacters work;
+      keep `start /unix` until Phase 4 validates a replacement.
+- [ ] Make `cancel()` and `stop()` race-free against the start worker; define what
+      happens if the user aborts while `Starting`.
+
+### Acceptance
+
+- `start()` returns in well under 50 ms; no network wait on the main thread.
+- The UI reflects `Starting` and `Finalizing`, and errors surface before capture.
+- Starting while finalizing is refused or queued, never silently overlapping.
+- Settings changes are picked up on the next session only.
+- No leaked threads/sockets; destructor joins cleanly.
+
+## Phase 3 — PBO async readback
+
+**Goal:** remove the synchronous `glReadPixels` stall from the game thread. This is
+the single biggest performance win and was already identified as the next capture
+optimization.
+
+### Tasks
+
+- [ ] Add a small PBO ring (2-3 buffers) around the existing FBO render.
+- [ ] Per frame: render into the FBO, issue `glReadPixels` into the next pack buffer,
+      insert a fence (`glFenceSync`), and immediately return to the game.
+- [ ] Before issuing, poll the oldest fence with **zero timeout**
+      (`glClientWaitSync(..., 0)`). If ready, map the PBO, copy into the frame-queue
+      slot, and recycle it. If not ready, reserve a duplicate marker as today.
+- [ ] Start with fence polling + copy on the main thread (small, safe under Wine).
+      Only move the map/copy to a worker with a shared GL context if profiling shows
+      the copy is still significant.
+- [ ] Keep the existing FBO double-render for this phase; keep the projection and
+      `ShaderLayer` behavior unchanged so visuals do not regress.
+- [ ] Add a hidden/opt-out setting (e.g. `use-pbo`) defaulting to on after the
+      in-game matrix passes.
+- [ ] Record the Phase 0 metrics before/after: main-thread capture cost, duplicated
+      frames, dropped frames, and captured fps.
+- [ ] **Optional 3b:** if PBO still leaves the game thread too expensive, render the
+      scene once into the FBO, present that FBO to the screen, read back bottom-up,
+      and rely on `FrameFlags::FlipVertical` + ffmpeg `vflip`. This removes the
+      custom projection delegate and the `ShaderLayer` flip. Gate it behind its own
+      measurement and visual regression check.
+
+### Acceptance
+
+- Game-thread capture cost drops materially against the Phase 0 baseline at
+  1080p/60, with no visual regression (including shader levels).
+- Queue depth 1 remains responsive; `duplicated` rises under backpressure but audio
+  still has `dropped 0` in normal play.
+- PBO path can be disabled and falls back cleanly to the synchronous path.
+- No GL errors or Wine-specific crashes across the in-game checklist.
+
+## Phase 4 — Startup/transport hardening (gated)
+
+**Goal:** remove the fixed-port/port-race and command-line fragility, and make
+helper readiness explicit. Start this only after Phases 1-2 are stable.
+
+### Tasks
+
+- [ ] Pick and validate one startup model under Wine:
+      - **Preferred:** mod listens on two ephemeral loopback ports (`127.0.0.1:0`),
+        passes the ports/token as bootstrap, helper connects back; or
+      - helper binds ephemeral ports and publishes them plus the token in a small
+        rendezvous file under `/dev/shm` that the mod polls.
+      Whichever is chosen, eliminate the fixed `ipc-port` + adjacent-port contract
+      and the helper's bind race.
+- [ ] Make the handshake the only source of encoder/output settings; keep argv to
+      bootstrap fields only. Remove duplicated validation where practical.
+- [ ] Remove `cmd.exe` string concatenation as the long-term launch mechanism;
+      require no spaces or shell metacharacters in any argument. If `start /unix`
+      remains, pass a bootstrap file/JSON path instead of many unquoted values.
+- [ ] Use scatter-gather sends (`WSASend`/`sendmsg`) for header+payload, size the
+      socket buffers deliberately, and add send timeouts so a wedged helper cannot
+      block a worker forever.
+- [ ] Move the helper install out of `drive_c` into the Flatpak data directory
+      (e.g. `$HOME/.var/app/com.usebottles.bottles/data/vaapi-recorder/`), update
+      `container/env.sh`, `scripts/install.sh`, and the default `helper-path`.
+- [ ] Add helper `--probe` mode: validate ffmpeg, `av1_vaapi`, `/dev/dri`, `/dev/shm`
+      and print structured JSON. Run it at mod load or before the first take.
+- [ ] Enforce a protocol version match with a clear in-game error and an install
+      hint.
+
+### Acceptance
+
+- No fixed ports, no adjacent-port assumption, no bind race in normal operation.
+- Paths with spaces and shell metacharacters work, or are rejected with a clear
+  error before spawning.
+- Helper readiness is explicit; the mod no longer relies on long blind retry loops.
+- A stale helper/mod pair fails loudly instead of misbehaving.
+- Capability probe catches missing ffmpeg/VAAPI before the user records.
+
+## Phase 5 — Encoder/mux consolidation (gated)
+
+**Goal:** remove the two-pass file copy and the most fragile MP4 surgery, but only
+if Phase 0-3 measurements or maintenance pain justify it.
+
+### Tasks
+
+- [ ] Replace the encode-then-mux pair with a single ffmpeg process:
+      video on `pipe:0`, PCM on `pipe:3` (or a FIFO), fed by independent writer
+      threads, with `-thread_queue_size` and explicit backpressure.
+- [ ] Verify A/V sync and frame counts against the current two-pass output; keep the
+      RAM-only guarantee and `+faststart`.
+- [ ] Isolate `normalizeAv1Crop` into a small `mp4` module with unit tests covering
+      the box layout it accepts and rejects. Do not extend the hand-rolled parser
+      without tests.
+- [ ] **Spike only:** evaluate replacing the ffmpeg CLI + binary MP4 rewrite with
+      libavformat/libavcodec (direct VAAPI hwcontext, PTS, crop metadata, one mux
+      pass). Adopt only if the spike clearly reduces failure modes or CPU cost.
+- [ ] Keep the encoder backend behind a small interface so a future software or
+      alternate-codec path does not leak into capture/session code.
+
+### Acceptance
+
+- One encoder child during a take; no intermediate `.mux.mp4` copy.
+- Same or better CPU/finalize time and identical sync/quality versus the baseline.
+- Crop normalization has tests for accepted and rejected layouts.
+- Failure modes (encoder exit, audio pipe break, crop failure) still obey Phase 1
+  commit/abort semantics.
+
+## Phase 6 — Portable core, tests, observability (continuous)
+
+**Goal:** make the logic testable without Wine or a GPU and make each session
+diagnosable after the fact. Do this incrementally alongside Phases 1-5; do not make
+it a big-bang refactor.
+
+### Tasks
+
+- [ ] Extract pure logic into a portable `core/` library: `FrameQueue`,
+      `AudioQueue`, protocol framing, capture pacing, MP4 box writer.
+- [ ] Add a native CMake test target (doctest or equivalent) for the core; run it
+      on Linux CI without a GPU or Wine.
+- [ ] Add a synthetic-frame + **null encoder** / dry-run mode so the full protocol
+      can run in CI.
+- [ ] Emit a machine-readable session report next to the output or in the log:
+      protocol version, dimensions/fps/settings, captured/sent/duplicated/dropped
+      frames, audio produced/consumed/dropped/gap, encode/finalize wall time,
+      ffmpeg version, outcome. Surface a one-line summary in-game.
+- [ ] Keep `ARCHITECTURE.md`, `PLAN.md`, `TESTING.md`, and this roadmap in sync as
+      each phase lands.
+
+### Acceptance
+
+- Core tests run in CI without GPU, Wine, or `/dev/dri`.
+- A failed session can be diagnosed from its report/log without reproducing it.
+- Documentation matches the shipped protocol and behavior.
+
+## Protocol changes (v9)
+
+Phase 1 needs a versioned protocol change. Keep it small and explicit:
+
+- `kVersion = 9`.
+- `FINAL` on the video socket carries expected video frame count (and remains the
+  only trigger that may publish). Either a `FinishRequest` payload on the existing
+  `kFinalFrameIndex` message or a new message type is acceptable; update the
+  `static_assert` sizes and the Python harness together.
+- Audio `FINAL` carries the final sample index instead of the current default `0`
+  (`AudioIpcClient::finish`/`sendControl`).
+- Helper validates both counts against its received frames and `writtenSamples`;
+  mismatch is `StreamError`, not a publish.
+- Mod and helper reject mismatched `kVersion` with a clear error; `--probe` and the
+  in-game notification should say which side is stale.
+
+## Verification strategy
+
+- **Helper matrix:** `scripts/run-helper-tests.sh` wraps
+  `scripts/helper-selftest.py` for: normal, `--no-audio`, `--audio-lead`,
+  `--abort`, abort before audio connect, one/two resets, `--drop-without-final`,
+  `--kill-after`, `--hung-client`, `--final-count-mismatch`, existing-file suffix,
+  and extreme encoder settings.
+- **Artifact assertions:** no MP4/status/log for aborts; no
+  `/dev/shm/vaapi-recorder-*` leftovers; status `ok` and frame counts for
+  successful runs.
+- **In-game matrix:** keep `TESTING.md` sections 4-5 as the manual gate for each
+  phase; add the PBO and async-start checks to it.
+- **Metrics gate:** Phase 3 and Phase 5 must show before/after numbers from Phase 0,
+  not just "feels better".
+
+## Deferred / do not start without evidence
+
+- libavformat/libavcodec migration (spike in Phase 5 only).
+- Shared-memory video transport (only if profiling shows socket copies dominate).
+- x11grab/PipeWire capture pivot (fallback only if in-mod capture stays too costly
+  after Phase 3).
+- Single-render/present (Phase 3b only if PBO is insufficient).
+- VFR/PTS-based capture and audio-clock drift compensation (revisit if sync errors
+  are measured).
+- Proper >2-channel downmix (document current stereo behavior; implement only if
+  users record with a multichannel FMOD layout).
+
+## Risks and mitigations
+
+| Risk | Mitigation |
+|---|---|
+| PBO/fences unreliable under Wine | Ship zero-timeout polling first; hidden `use-pbo` opt-out; keep synchronous fallback |
+| Protocol v9 breaks an installed helper | Version check with actionable notification; install script updates both |
+| Async start races with stop/abort | Explicit state machine + tests for start/abort/stop interleavings |
+| Single-ffmpeg deadlock | Separate writer threads, `-thread_queue_size`, bounded queues, timeouts |
+| Connection inversion fails under Wine | Validate model in Phase 4 before building on it; keep current spawn as fallback |
+| Refactor churn | One phase per change set; regression tests land with the code |

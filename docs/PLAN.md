@@ -1,6 +1,6 @@
 # VAAPI Recorder — Design Notes
 
-Concise record of the current design. For implementation details, see `ARCHITECTURE.md`; for verification, see `TESTING.md`.
+Concise record of the current design. For implementation details, see `ARCHITECTURE.md`; for verification, see `TESTING.md`; for the ordered execution plan, see `ROADMAP.md`.
 
 ## Status
 
