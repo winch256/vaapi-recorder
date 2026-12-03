@@ -1,6 +1,6 @@
 # VAAPI Recorder — Design Notes
 
-Concise record of the current design. For implementation details, see `ARCHITECTURE.md`; for verification, see `TESTING.md`; for the ordered execution plan, see `ROADMAP.md`.
+Concise design notes: goals, key decisions, status, and risks. For the wire protocol, see `PROTOCOL.md`; for runtime internals, see `ARCHITECTURE.md`; for verification, see `TESTING.md`; for the ordered execution plan, see `ROADMAP.md`.
 
 ## Status
 
@@ -21,18 +21,11 @@ Record Geometry Dash 2.2091 inside a Bottles/Wine prefix with a standalone Geode
 | Files | Buffer in `/dev/shm`, never overwrite, no artifacts on abort | Avoid partial outputs and storage churn |
 | Auto-stop | Default `Delay + music end`; fallback `Fixed delay` | Captures post-complete tail while keeping a manual escape hatch |
 
-## Protocol v8 summary
+## Protocol
 
-Two loopback sockets: video on `ipc-port`, PCM on `ipc-port+1`.
-
-- **Video handshake (72B)** + requested path: token, WxH, fps, codec=2 (AV1), CQP/async/b-depth/GOP/tiles, audio format. Ack returns accepted + planned output path.
-- **Audio handshake (24B)**: token, sample rate, channels. Separate ack.
-- **Video messages (12B header)**: RGBA frames; control indices for reset(generation), abort, final.
-- **Audio messages (20B header)**: contiguous `f32le` chunks with type, generation, monotonic `sampleIndex`.
-- **Stop:** drain video+PCM finals, mux FLAC by sample timing, copy MP4, send `FinalStatus`.
-- **Abort/discard:** abort removes session artifacts; discard restarts ffmpeg and clears RAM buffers for the next attempt.
-
-`scripts/helper-selftest.py` is the protocol regression harness.
+See `PROTOCOL.md` for the v8 wire layout, connection/session flow, validation rules,
+and the planned v9 commit changes. `scripts/helper-selftest.py` is the protocol
+regression harness.
 
 ## Current risks / follow-ups
 

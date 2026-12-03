@@ -1,5 +1,8 @@
 # Runtime Architecture (v8)
 
+Wire format, message layouts, and session flow: see `PROTOCOL.md`. This document
+covers the runtime process/data-flow design.
+
 ## Process boundaries
 
 ```

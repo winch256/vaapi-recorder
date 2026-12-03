@@ -3,7 +3,7 @@
 Status: **proposed**, based on v0.9.1 / protocol v8.
 
 This is the execution plan for hardening and improving the recorder. It supersedes
-the informal "next steps" list in `ARCHITECTURE.md` and `PLAN.md`; keep those as
+the informal "next steps" list in `ARCHITECTURE.md` and `DESIGN.md`; keep those as
 design/behavior references.
 
 ## Guiding principles
@@ -88,9 +88,9 @@ file, an orphan, or a `std::terminate`.
 - [ ] **Commit rule:** publish only on `Completed`, which requires an explicit
       `FINAL`, a successful encoder exit, and matching counts. EOF, partial reads,
       watchdog expiry, and signals map to abort/no-publish.
-- [ ] Protocol v9 (see "Protocol changes" below): `FINAL` carries the expected video
-      frame count and audio sample count; audio `FINAL` carries its sample index.
-      The helper validates them against what it received/buffered.
+- [ ] Protocol v9 (see `PROTOCOL.md` and "Protocol changes" below): `FINAL` carries
+      the expected video frame count and audio sample count; audio `FINAL` carries its
+      sample index. The helper validates them against what it received/buffered.
 - [ ] Add a post-connection watchdog:
       - `SO_RCVTIMEO` on video and audio sockets.
       - Liveness timestamp updated by each frame/control/PCM message.
@@ -292,8 +292,8 @@ it a big-bang refactor.
       protocol version, dimensions/fps/settings, captured/sent/duplicated/dropped
       frames, audio produced/consumed/dropped/gap, encode/finalize wall time,
       ffmpeg version, outcome. Surface a one-line summary in-game.
-- [ ] Keep `ARCHITECTURE.md`, `PLAN.md`, `TESTING.md`, and this roadmap in sync as
-      each phase lands.
+- [ ] Keep `DESIGN.md`, `ARCHITECTURE.md`, `PROTOCOL.md`, `TESTING.md`, and this
+      roadmap in sync as each phase lands.
 
 ### Acceptance
 
@@ -308,8 +308,9 @@ Phase 1 needs a versioned protocol change. Keep it small and explicit:
 - `kVersion = 9`.
 - `FINAL` on the video socket carries expected video frame count (and remains the
   only trigger that may publish). Either a `FinishRequest` payload on the existing
-  `kFinalFrameIndex` message or a new message type is acceptable; update the
-  `static_assert` sizes and the Python harness together.
+  `kFinalFrameIndex` message or a new message type is acceptable; update
+  `PROTOCOL.md`, `shared/protocol.hpp`, and the Python harness together, keeping the
+  `static_assert` sizes in agreement.
 - Audio `FINAL` carries the final sample index instead of the current default `0`
   (`AudioIpcClient::finish`/`sendControl`).
 - Helper validates both counts against its received frames and `writtenSamples`;

@@ -45,8 +45,9 @@ Use the small **REC** button at the top-left of a level's info screen to start p
 
 | Path | Purpose |
 |---|---|
-| `docs/PLAN.md` | Concise design notes: decisions, protocol summary, status, risks |
+| `docs/DESIGN.md` | Design notes: goals, key decisions, status, risks |
 | `docs/ARCHITECTURE.md` | Runtime process/data-flow design and failure handling |
+| `docs/PROTOCOL.md` | Wire protocol layout, session flow, validation, and versioning |
 | `docs/ROADMAP.md` | Ordered hardening/performance phases, gates, and acceptance criteria |
 | `docs/TESTING.md` | Verification checklist |
 | `container/` | Podman scripts and local build image |
