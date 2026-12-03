@@ -30,7 +30,7 @@ Use the small **REC** button at the top-left of a level's info screen to start p
 * **Audio:** Optional FMOD master-mix capture is on by default. PCM is tapped by a pass-through DSP into a lock-free ring, streamed on a dedicated socket with monotonic sample indices, and muxed as lossless 32-bit FLAC. Audio is the clock; video may duplicate frames when encoding falls behind, but PCM is not padded, resampled, or frame-paced.
 * **Start/stop:** Level-menu **REC** arms recording, restart-and-record/stop keybind controls in-level recording, deaths/respawns discard the failed attempt and continue, exiting a level aborts the whole session, and output files never overwrite existing recordings (`_2`, `_3`, ...).
 * **Automatic stop:** Default **Delay + music end** waits for `endscreen-seconds`, then for GD's background music channel to stop. **Fixed delay** restores the old delay-only behavior. The music wait has no timeout; the keybind is the manual escape hatch.
-* **Settings:** AV1 CQP (`-global_quality`, 1-51), async depth, B-frame depth, keyframe interval, optional tile layout, frame queue depth, force-TPS, hide-preview, and record-audio. Output resolution always matches the game framebuffer.
+* **Settings:** AV1 CQP (`-global_quality`, 1-51), async depth, B-frame depth, keyframe interval, optional tile layout, frame queue depth, force-TPS, hide-preview, record-audio, and opt-in timing logs. Output resolution always matches the game framebuffer.
 
 ## Known limitations
 
@@ -50,6 +50,7 @@ Use the small **REC** button at the top-left of a level's info screen to start p
 | `docs/PROTOCOL.md` | Wire protocol layout, session flow, validation, and versioning |
 | `docs/ROADMAP.md` | Ordered hardening/performance phases, gates, and acceptance criteria |
 | `docs/TESTING.md` | Verification checklist |
+| `docs/BASELINE.md` | Phase 0 measurements, verification results, and named tests to add |
 | `container/` | Podman scripts and local build image |
 | `mod/` | Geode mod project (Win64, GD 2.2091, Geode 6.0.0) |
 | `helper/` | Native Linux encoder helper project |

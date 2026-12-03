@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -49,10 +50,27 @@ struct Options {
     std::string output;
     std::string ffmpeg = "/usr/bin/ffmpeg";
     std::string device = "/dev/dri/renderD128";
+    bool debugTiming = false;
 };
+
+using SteadyClock = std::chrono::steady_clock;
 
 void logLine(const char* level, const std::string& message) {
     std::fprintf(stderr, "[vaapi-helper][%s] %s\n", level, message.c_str());
+}
+
+double elapsedMs(SteadyClock::time_point start) {
+    return std::chrono::duration<double, std::milli>(SteadyClock::now() - start).count();
+}
+
+double spanMs(SteadyClock::time_point start, SteadyClock::time_point end) {
+    return std::chrono::duration<double, std::milli>(end - start).count();
+}
+
+std::string formatMs(double value) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%.2f", value);
+    return buffer;
 }
 
 std::string errorMessage(const std::string& what) {
@@ -119,12 +137,14 @@ bool parseArgs(int argc, char** argv, Options& out) {
         } else if (key == "--device") {
             if (!next(i)) return false;
             out.device = argv[i];
+        } else if (key == "--debug-timing") {
+            out.debugTiming = true;
         } else if (key == "--help") {
             std::fprintf(stderr,
                 "usage: vaapi-recorder-helper --port N --audio-port N --token N "
                 "--width N --height N --fps N --global-quality N --async-depth N "
                 "--b-depth N --gop N --output PATH [--tiles CxR] [--tile-groups N] "
-                "[--codec N] [--ffmpeg PATH] [--device PATH]\n"
+                "[--codec N] [--ffmpeg PATH] [--device PATH] [--debug-timing]\n"
                 "  global-quality: 1-51 CQP value (0 means unset)\n"
                 "  async-depth:    1-64\n"
                 "  b-depth:        1-4\n"
@@ -1109,6 +1129,7 @@ bool normalizeAv1Crop(const std::string& path, uint32_t requestedWidth,
 }
 
 int run(const Options& opt) {
+    const auto runStart = SteadyClock::now();
     std::string plannedOutput = uniquePath(opt.output);
     if (plannedOutput != opt.output) {
         logLine("info", "output already exists; using " + plannedOutput);
@@ -1339,6 +1360,8 @@ int run(const Options& opt) {
     std::vector<uint8_t> frame(expected);
     uint64_t frameCount = 0;
     bool failed = false;
+    double firstFrameMs = -1.0;
+    const auto receiveStart = SteadyClock::now();
 
     for (;;) {
         FrameHeader header{};
@@ -1448,13 +1471,17 @@ int run(const Options& opt) {
             failed = true;
             break;
         }
+        if (frameCount == 0) firstFrameMs = elapsedMs(runStart);
         ++frameCount;
     }
 
+    const auto receiveEnd = SteadyClock::now();
     int exitCode = stopEncoder(encoder, false);
+    const auto encoderDone = SteadyClock::now();
     // The final audio marker is sent on its own socket; wait for the PCM tail
     // before closing the file so ffmpeg sees every captured sample.
     if (audioThread.joinable()) audioThread.join();
+    const auto audioDone = SteadyClock::now();
     closeSharedPcm(audioState);
     {
         std::lock_guard<std::mutex> lock(audioState.mutex);
@@ -1471,6 +1498,7 @@ int run(const Options& opt) {
     // AMD VAAPI can advertise 1920x1080 in the MP4 while the AV1 bitstream
     // decodes as 1920x1082. Probe one frame and add the missing crop metadata
     // before audio muxing so clap-aware players crop the padded rows away.
+    const auto cropStart = SteadyClock::now();
     if (ok) {
         uint32_t decodedWidth = 0;
         uint32_t decodedHeight = 0;
@@ -1492,6 +1520,7 @@ int run(const Options& opt) {
             }
         }
     }
+    const auto cropEnd = SteadyClock::now();
 
     std::string reason;
     if (failed) reason = "video stream transfer failed";
@@ -1506,6 +1535,7 @@ int run(const Options& opt) {
 
     // Audio is muxed only after video encoding succeeds. This keeps the fast
     // video path single-pipe while still storing every byte in /dev/shm.
+    const auto muxStart = SteadyClock::now();
     if (ok && audioEnabled) {
         std::string muxError;
         int muxExit = muxAudio(opt, handshake, ram.video, ram.audio,
@@ -1521,8 +1551,10 @@ int run(const Options& opt) {
             logLine("info", "muxed PCM into RAM file " + ram.mixed);
         }
     }
+    const auto muxEnd = SteadyClock::now();
 
     std::string finalPath;
+    const auto publishStart = SteadyClock::now();
     if (ok) {
         const std::string& source = audioEnabled ? ram.mixed : ram.video;
         std::string publishError;
@@ -1534,16 +1566,35 @@ int run(const Options& opt) {
     } else {
         finalPath = uniquePath(plannedOutput);
     }
+    const auto publishEnd = SteadyClock::now();
 
     std::string ignored;
     ensureParent(finalPath, ignored);
     auto finalLogPath = finalPath + ".ffmpeg.log";
     std::string logCopyError;
+    const auto logCopyStart = SteadyClock::now();
     copyLogFile(ram.log, finalLogPath, logCopyError);
+    const auto logCopyEnd = SteadyClock::now();
     if (!reason.empty()) {
         reason += "; see " + finalLogPath;
     } else if (!logCopyError.empty()) {
         reason = logCopyError;
+    }
+
+    if (opt.debugTiming) {
+        logLine("info",
+                "timing: startup=" + formatMs(spanMs(runStart, receiveStart)) +
+                " ms first_frame=" +
+                formatMs(firstFrameMs >= 0.0 ? firstFrameMs : -1.0) +
+                " ms receive=" + formatMs(spanMs(receiveStart, receiveEnd)) +
+                " ms stop_encoder=" + formatMs(spanMs(receiveEnd, encoderDone)) +
+                " ms audio_join=" + formatMs(spanMs(encoderDone, audioDone)) +
+                " ms crop=" + formatMs(spanMs(cropStart, cropEnd)) +
+                " ms mux=" + formatMs(spanMs(muxStart, muxEnd)) +
+                " ms publish=" + formatMs(spanMs(publishStart, publishEnd)) +
+                " ms log_copy=" + formatMs(spanMs(logCopyStart, logCopyEnd)) +
+                " ms finalize=" + formatMs(spanMs(receiveEnd, publishEnd)) +
+                " ms total=" + formatMs(elapsedMs(runStart)) + " ms");
     }
 
     logLine(ok ? "info" : "error",

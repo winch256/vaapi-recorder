@@ -41,25 +41,33 @@ results from Phases 0-3; do not start them just because they are listed.
 
 ### Tasks
 
-- [ ] Tag or branch the current v0.9.1 state so every phase can be compared.
-- [ ] Add temporary/permanent capture timing instrumentation: render, readback,
+- [x] Tag or branch the current v0.9.1 state so every phase can be compared.
+      Tagged `v0.9.1-baseline` at `2e4450f`.
+- [x] Add temporary/permanent capture timing instrumentation: render, readback,
       queue reserve/publish, socket send, and finalize wall time. Log p50/p95 per
-      session behind a debug flag.
+      session behind a debug flag (`debug-timing`).
 - [ ] Record baseline numbers at 1080p/60 with queue depth 1/3/8 and audio on/off:
       `Frame handoff: sent ... captured ... duplicated ... dropped ...`, ring peak,
       dropped audio, and main-thread stall per frame.
+      *Helper-side 1080p/60 audio on/off is measured; in-game queue-depth rows
+      are still pending (see `docs/BASELINE.md`).*
 - [ ] Record baseline startup latency and the worst-case main-thread block from
-      `Recorder::start()`.
-- [ ] Run the existing verification matrix in `TESTING.md` sections 2-3 and note
-      every observed failure or artifact.
-- [ ] Turn known risky behaviors into named tests-to-add (see Phase 1/2 lists):
+      `Recorder::start()`. *Helper startup is measured; the in-game mod-side
+      startup rows are still pending.*
+- [x] Run the existing verification matrix in `TESTING.md` sections 2-3 and note
+      every observed failure or artifact. *9/9 pass in the Bottles sandbox; see
+      `docs/BASELINE.md`.*
+- [x] Turn known risky behaviors into named tests-to-add (see Phase 1/2 lists):
       EOF without FINAL, hung client, discard-path failure, overlapping start,
       full queue, audio-only lead, abort before audio connects.
+      *Named in `docs/BASELINE.md`; `scripts/run-helper-tests.sh` now runs the
+      existing matrix and is the extension point for Phase 1 cases.*
 
-### Acceptance
+### Baseline
 
-- Baseline table is checked in (append it to this file or a `docs/BASELINE.md`).
-- Every later phase names which number it improves or which failure it removes.
+The table of record is `docs/BASELINE.md`. Phase 0 is not fully closed until the
+in-game mod-side rows in that file are filled in. Every later phase must name
+which number it improves or which failure it removes.
 
 ## Phase 1 — Helper session lifecycle and commit semantics
 

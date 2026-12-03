@@ -74,6 +74,16 @@ Additional v8 cases, each with a fresh output path and helper process:
 * Abort before the PCM client connects (e.g. video handshake followed immediately by `index=0xFFFFFFFD`): the helper must exit silently with `recording aborted before PCM client connected` and still leave no artifacts.
 * `--reset-after 30 --reset-after 60`: only the final 60 frames/48,000 samples survive, with two `discarding attempt` lines.
 
+Run the whole matrix, including the checks in section 3 that are scripted, with:
+
+```sh
+USE_FLATPAK=1 ./scripts/run-helper-tests.sh   # match the Bottles launch path
+./scripts/run-helper-tests.sh                 # direct host run
+```
+
+Add `--debug-timing` to the helper to log the Phase 0 per-session timing line.
+The baseline of record and the pending in-game rows are in `docs/BASELINE.md`.
+
 ### RAM buffering check
 
 ```sh

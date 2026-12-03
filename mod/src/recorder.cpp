@@ -1,6 +1,7 @@
 #include "recorder.hpp"
 
 #include "audio.hpp"
+#include "timing.hpp"
 
 #include <Geode/cocos/include/CCProtocols.h>
 #include <Geode/cocos/platform/win32/CCGL.h>
@@ -14,6 +15,12 @@
 namespace vaapi_recorder {
 
 namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double elapsedMs(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
 
 class ProjectionDelegate : public cocos2d::CCDirectorDelegate {
 public:
@@ -55,6 +62,26 @@ struct Recorder::Session {
     // at the producer's current head so sample 0 matches video frame 0.
     std::atomic<bool> audioGateOpen{false};
     std::vector<float> audioScratch; // audio worker-owned
+
+    // Phase 0 timing. Disabled unless the debug timing setting is on, so the
+    // production path only pays a relaxed atomic load per recorded stage.
+    bool timingEnabled = false;
+    DurationHistogram reserve;
+    DurationHistogram render;
+    DurationHistogram readback;
+    DurationHistogram publish;
+    DurationHistogram socketSend;
+    DurationHistogram audioSocketSend;
+    DurationHistogram frameTotal;
+    DurationHistogram finalize;
+    Clock::time_point startBegin;
+    double startupAudioMs = -1.0;
+    double startupSpawnMs = -1.0;
+    double startupVideoConnectMs = -1.0;
+    double startupAudioConnectMs = -1.0;
+    double startupSetupMs = -1.0;
+    double startupTotalMs = -1.0;
+    std::atomic<double> firstFrameMs{-1.0};
 };
 
 void FrameQueue::reset(size_t depth, size_t frameSize) {
@@ -227,20 +254,26 @@ public:
         if (m_fbo) glDeleteFramebuffers(1, &m_fbo);
     }
 
-    void capture(cocos2d::CCNode* node, uint8_t* buffer, size_t bufferSize) {
+    void capture(cocos2d::CCNode* node, uint8_t* buffer, size_t bufferSize,
+                 DurationHistogram* renderTiming = nullptr,
+                 DurationHistogram* readbackTiming = nullptr) {
         if (!node || !buffer || bufferSize < static_cast<size_t>(m_width) * m_height * 4) return;
 
         glViewport(0, 0, m_width, m_height);
         glGetIntegerv(GL_FRAMEBUFFER_BINDING, &m_oldFBO);
         glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
 
+        auto renderBegin = renderTiming ? Clock::now() : Clock::time_point{};
         auto director = cocos2d::CCDirector::sharedDirector();
         director->setProjection(cocos2d::kCCDirectorProjectionCustom);
         node->visit();
         director->setProjection(cocos2d::kCCDirectorProjection2D);
+        if (renderTiming) renderTiming->record(Clock::now() - renderBegin);
 
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        auto readbackBegin = readbackTiming ? Clock::now() : Clock::time_point{};
         glReadPixels(0, 0, m_width, m_height, GL_RGBA, GL_UNSIGNED_BYTE, buffer);
+        if (readbackTiming) readbackTiming->record(Clock::now() - readbackBegin);
 
         glBindFramebuffer(GL_FRAMEBUFFER, m_oldFBO);
         director->setViewport();
@@ -305,9 +338,39 @@ void Recorder::logFrameStats(Session const& session, uint32_t sent) const {
         session.audio.consumedFrames(),
         session.audio.peakPendingFrames(),
         session.audio.droppedFrames());
+
+    if (!session.timingEnabled) return;
+
+    auto frame = session.frameTotal.summary();
+    auto reserve = session.reserve.summary();
+    auto render = session.render.summary();
+    auto readback = session.readback.summary();
+    auto publish = session.publish.summary();
+    auto send = session.socketSend.summary();
+    auto audioSend = session.audioSocketSend.summary();
+    auto finalize = session.finalize.summary();
+
+    geode::log::info(
+        "Timing p50/p95 ms: frame {:.3f}/{:.3f} (max {:.3f}, n={}), "
+        "reserve {:.3f}/{:.3f}, render {:.3f}/{:.3f}, "
+        "readback {:.3f}/{:.3f}, publish {:.3f}/{:.3f}, "
+        "video send {:.3f}/{:.3f}, audio send {:.3f}/{:.3f}",
+        frame.p50Ms, frame.p95Ms, frame.maxMs, frame.count,
+        reserve.p50Ms, reserve.p95Ms, render.p50Ms, render.p95Ms,
+        readback.p50Ms, readback.p95Ms, publish.p50Ms, publish.p95Ms,
+        send.p50Ms, send.p95Ms, audioSend.p50Ms, audioSend.p95Ms);
+    geode::log::info(
+        "Timing startup: total {:.2f} ms (audio {:.2f}, spawn {:.2f}, "
+        "video connect {:.2f}, audio connect {:.2f}, setup {:.2f}); "
+        "first frame {:.2f} ms; finalize {:.2f} ms (n={})",
+        session.startupTotalMs, session.startupAudioMs, session.startupSpawnMs,
+        session.startupVideoConnectMs, session.startupAudioConnectMs,
+        session.startupSetupMs, session.firstFrameMs.load(std::memory_order_relaxed),
+        finalize.count ? finalize.p50Ms : -1.0, finalize.count);
 }
 
 bool Recorder::start(RecorderSettings settings, std::string& error) {
+    const auto startBegin = Clock::now();
     if (m_recording.exchange(true)) {
         error = "Recording is already active.";
         return false;
@@ -316,6 +379,16 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
 
     auto session = std::make_shared<Session>();
     session->settings = std::move(settings);
+    session->startBegin = startBegin;
+    session->timingEnabled = session->settings.debugTiming;
+    session->reserve.setEnabled(session->timingEnabled);
+    session->render.setEnabled(session->timingEnabled);
+    session->readback.setEnabled(session->timingEnabled);
+    session->publish.setEnabled(session->timingEnabled);
+    session->socketSend.setEnabled(session->timingEnabled);
+    session->audioSocketSend.setEnabled(session->timingEnabled);
+    session->frameTotal.setEnabled(session->timingEnabled);
+    session->finalize.setEnabled(session->timingEnabled);
 
     if (session->settings.audioEnabled) {
         uint32_t rate = 0;
@@ -330,6 +403,7 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
         session->settings.audioSampleRate = 0;
         session->settings.audioChannels = 0;
     }
+    session->startupAudioMs = elapsedMs(startBegin);
 
     LaunchInfo launch;
     launch.helperPath = session->settings.helperPath;
@@ -350,25 +424,30 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
     launch.tileColumns = session->settings.tileColumns;
     launch.tileRows = session->settings.tileRows;
     launch.tileGroups = session->settings.tileGroups;
+    launch.debugTiming = session->settings.debugTiming;
 
     if (!spawnHelper(launch, error)) {
         AudioCapture::get().stop();
         m_recording.store(false);
         return false;
     }
+    session->startupSpawnMs = elapsedMs(startBegin);
 
     // The helper opens its PCM listener only after the video handshake, so the
     // video socket must be connected before audio starts retrying. The worker
     // below reuses this connection instead of opening a second one.
+    const auto videoConnectBegin = Clock::now();
     if (!session->ipc.connect(session->settings, error)) {
         AudioCapture::get().stop();
         m_recording.store(false);
         return false;
     }
+    session->startupVideoConnectMs = elapsedMs(videoConnectBegin);
 
     if (session->settings.audioEnabled) {
         // connectLoopback retries here, keeping FMOD's callback independent of
         // native helper startup timing.
+        const auto audioConnectBegin = Clock::now();
         if (!session->audioIpc.connect(session->settings.audioPort, session->settings.token,
                                        session->settings.audioSampleRate,
                                        session->settings.audioChannels, error)) {
@@ -379,8 +458,10 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
             m_recording.store(false);
             return false;
         }
+        session->startupAudioConnectMs = elapsedMs(audioConnectBegin);
     }
 
+    const auto setupBegin = Clock::now();
     auto frameSize = static_cast<size_t>(session->settings.width) *
                      session->settings.height * 4u;
     session->queue.reset(session->settings.queueDepth, frameSize);
@@ -395,6 +476,7 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
     m_oldProjectionDelegate = director->m_pProjectionDelegate;
     m_newProjectionDelegate = new ProjectionDelegate();
     director->m_pProjectionDelegate = m_newProjectionDelegate;
+    session->startupSetupMs = elapsedMs(setupBegin);
 
     geode::log::info(
         "Recording started: {}x{}@{} -> {} (AV1 CQP {}, async_depth {}, b_depth {}, gop {}, "
@@ -407,6 +489,16 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
             ? std::to_string(session->settings.audioSampleRate) + " Hz/" +
                   std::to_string(session->settings.audioChannels) + " ch"
             : "disabled");
+
+    session->startupTotalMs = elapsedMs(startBegin);
+    if (session->timingEnabled) {
+        geode::log::info(
+            "Startup timing: total {:.2f} ms (audio {:.2f}, spawn {:.2f}, "
+            "video connect {:.2f}, audio connect {:.2f}, setup {:.2f})",
+            session->startupTotalMs, session->startupAudioMs,
+            session->startupSpawnMs, session->startupVideoConnectMs,
+            session->startupAudioConnectMs, session->startupSetupMs);
+    }
 
     if (session->settings.audioEnabled) {
         std::thread([this, session] { audioWorker(session); }).detach();
@@ -473,12 +565,21 @@ void Recorder::captureFrame(cocos2d::CCNode* node) {
     auto session = m_session;
     if (!session || !m_recording.load(std::memory_order_acquire)) return;
 
+    const auto frameBegin = session->timingEnabled ? Clock::now() : Clock::time_point{};
     size_t slot = FrameQueue::kDuplicate;
     uint64_t generation = 0;
-    if (!session->queue.reserve(slot, generation)) return;
+    const auto reserveBegin = session->timingEnabled ? Clock::now() : Clock::time_point{};
+    const bool reserved = session->queue.reserve(slot, generation);
+    if (session->timingEnabled) {
+        session->reserve.record(Clock::now() - reserveBegin);
+    }
+    if (!reserved) return;
 
     if (slot == FrameQueue::kDuplicate) {
         session->duplicated.fetch_add(1, std::memory_order_relaxed);
+        if (session->timingEnabled) {
+            session->frameTotal.record(Clock::now() - frameBegin);
+        }
         return;
     }
 
@@ -486,9 +587,16 @@ void Recorder::captureFrame(cocos2d::CCNode* node) {
     // lead is corrected by the helper when it muxes by sample clock.
 
     if (m_renderTexture) {
-        m_renderTexture->capture(node, session->queue.data(slot), session->queue.size());
+        m_renderTexture->capture(
+            node, session->queue.data(slot), session->queue.size(),
+            session->timingEnabled ? &session->render : nullptr,
+            session->timingEnabled ? &session->readback : nullptr);
     }
+    const auto publishBegin = session->timingEnabled ? Clock::now() : Clock::time_point{};
     session->queue.publish(slot, generation);
+    if (session->timingEnabled) {
+        session->publish.record(Clock::now() - publishBegin);
+    }
 
     // Align PCM to the first real frame. Helper startup and the loopback
     // handshake can produce a few hundred ms of audio before any picture
@@ -499,6 +607,13 @@ void Recorder::captureFrame(cocos2d::CCNode* node) {
                           session->audio.producedFrames());
     }
     session->captured.fetch_add(1, std::memory_order_relaxed);
+    if (session->timingEnabled) {
+        double expectedFirstFrame = -1.0;
+        session->firstFrameMs.compare_exchange_strong(
+            expectedFirstFrame, elapsedMs(session->startBegin),
+            std::memory_order_relaxed);
+        session->frameTotal.record(Clock::now() - frameBegin);
+    }
 }
 
 void Recorder::audioWorker(std::shared_ptr<Session> session) {
@@ -545,9 +660,14 @@ void Recorder::audioWorker(std::shared_ptr<Session> session) {
             return applyReset();
         }
         const auto bytes = static_cast<size_t>(got) * channels * sizeof(float);
-        if (!session->audioIpc.sendPcm(
-                reinterpret_cast<uint8_t const*>(session->audioScratch.data()), bytes,
-                generation, sent, error)) {
+        const auto audioSendBegin = session->timingEnabled ? Clock::now() : Clock::time_point{};
+        const bool sentPcm = session->audioIpc.sendPcm(
+            reinterpret_cast<uint8_t const*>(session->audioScratch.data()), bytes,
+            generation, sent, error);
+        if (session->timingEnabled) {
+            session->audioSocketSend.record(Clock::now() - audioSendBegin);
+        }
+        if (!sentPcm) {
             fail(error.empty() ? "failed to send PCM" : error);
             return false;
         }
@@ -590,9 +710,14 @@ void Recorder::audioWorker(std::shared_ptr<Session> session) {
             const uint32_t got = session->audio.read(session->audioScratch.data(), kChunkFrames);
             if (got == 0) break;
             const auto bytes = static_cast<size_t>(got) * channels * sizeof(float);
-            if (!session->audioIpc.sendPcm(
-                    reinterpret_cast<uint8_t const*>(session->audioScratch.data()), bytes,
-                    generation, sent, error)) {
+            const auto audioSendBegin = session->timingEnabled ? Clock::now() : Clock::time_point{};
+            const bool sentPcm = session->audioIpc.sendPcm(
+                reinterpret_cast<uint8_t const*>(session->audioScratch.data()), bytes,
+                generation, sent, error);
+            if (session->timingEnabled) {
+                session->audioSocketSend.record(Clock::now() - audioSendBegin);
+            }
+            if (!sentPcm) {
                 fail(error.empty() ? "failed to drain PCM" : error);
                 break;
             }
@@ -636,7 +761,11 @@ void Recorder::worker(std::shared_ptr<Session> session) {
     auto finalizeAndReport = [this, session]() {
         protocol::FinalStatus status;
         std::string finishError;
+        const auto finalizeBegin = session->timingEnabled ? Clock::now() : Clock::time_point{};
         bool gotStatus = session->ipc.finish(status, finishError);
+        if (session->timingEnabled) {
+            session->finalize.record(Clock::now() - finalizeBegin);
+        }
         std::string path = session->ipc.outputPath().empty()
             ? session->settings.output : session->ipc.outputPath();
 
@@ -711,7 +840,16 @@ void Recorder::worker(std::shared_ptr<Session> session) {
 
         auto* pixels = message.duplicate ? session->queue.lastFrameData()
                                          : session->queue.data(message.slot);
-        if (!pixels || !session->ipc.sendFrame(pixels, session->queue.size(), index, error)) {
+        bool sentFrame = false;
+        if (pixels) {
+            const auto sendBegin = session->timingEnabled ? Clock::now() : Clock::time_point{};
+            sentFrame = session->ipc.sendFrame(
+                pixels, session->queue.size(), index, error);
+            if (session->timingEnabled) {
+                session->socketSend.record(Clock::now() - sendBegin);
+            }
+        }
+        if (!pixels || !sentFrame) {
             abort(error.empty() ? "frame queue slot is unavailable" : error, index);
             return;
         }

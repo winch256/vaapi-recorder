@@ -26,6 +26,7 @@ struct LaunchInfo {
     uint32_t tileColumns = 0;
     uint32_t tileRows = 0;
     uint32_t tileGroups = 1;
+    bool debugTiming = false;
 };
 
 /// Launches the native Linux helper from the Windows mod through Wine's

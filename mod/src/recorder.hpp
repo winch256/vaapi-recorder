@@ -26,6 +26,7 @@ struct RecorderSettings : StreamSettings {
     std::string device;
     uint32_t queueDepth = 3;
     bool audioEnabled = true;
+    bool debugTiming = false;
 };
 
 /// Bounded single-producer/single-consumer frame handoff.

@@ -28,6 +28,7 @@ bool spawnHelper(LaunchInfo const& info, std::string& error) {
          << " --output " << info.output
          << " --ffmpeg " << info.ffmpegPath
          << " --device " << info.device;
+    if (info.debugTiming) args << " --debug-timing";
 
     std::string commandLine = "C:\\windows\\system32\\cmd.exe" + args.str();
     geode::log::debug("Launching helper: {}", commandLine);
