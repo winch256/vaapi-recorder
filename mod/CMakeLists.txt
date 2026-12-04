@@ -5,13 +5,26 @@ set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
 project(VAAPIRecorder VERSION 0.1.0 LANGUAGES CXX)
 
+option(VAAPI_PLAYTEST "Build the deterministic in-game playtest harness" OFF)
+
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS src/*.cpp)
+# The harness is opt-in. Keep it out of normal release builds even though the
+# file lives next to the regular sources.
+list(FILTER SOURCES EXCLUDE REGEX "/playtest\\.cpp$")
 
 add_library(${PROJECT_NAME} SHARED ${SOURCES})
 target_include_directories(${PROJECT_NAME} PRIVATE
     src
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared
 )
+
+if (VAAPI_PLAYTEST)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE VAAPI_PLAYTEST)
+    target_sources(${PROJECT_NAME} PRIVATE src/playtest.cpp)
+    message(STATUS "VAAPI playtest harness: enabled")
+else()
+    message(STATUS "VAAPI playtest harness: disabled")
+endif()
 
 if (WIN32)
     # Prevent windows.h from pulling in the legacy winsock.h before WinSock2.h.

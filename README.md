@@ -50,6 +50,7 @@ Use the small **REC** button at the top-left of a level's info screen to start p
 | `docs/PROTOCOL.md` | Wire protocol layout, session flow, validation, and versioning |
 | `docs/ROADMAP.md` | Ordered hardening/performance phases, gates, and acceptance criteria |
 | `docs/TESTING.md` | Verification checklist |
+| `docs/PLAYTEST.md` | Deterministic in-game playtest automation using an embedded auto level |
 | `docs/BASELINE.md` | Phase 0 measurements, verification results, and named tests to add |
 | `container/` | Podman scripts and local build image |
 | `mod/` | Geode mod project (Win64, GD 2.2091, Geode 6.0.0) |

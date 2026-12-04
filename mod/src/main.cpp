@@ -25,6 +25,10 @@
 #include <utility>
 
 #include "recorder.hpp"
+#include "recording_session.hpp"
+#ifdef VAAPI_PLAYTEST
+#include "playtest.hpp"
+#endif
 #include "../../shared/protocol.hpp"
 
 using namespace geode::prelude;
@@ -153,68 +157,8 @@ void startRecording() {
         return;
     }
 
-    resetCaptureTiming();
-    g_diedWhileRecording = false;
-
-    RecorderSettings settings;
-    // Always capture the game's real framebuffer so the video matches what the
-    // player sees. Resizing the design resolution for a manual output size
-    // cropped or letterboxed the preview and complicated UI placement.
-    auto frame = cocos2d::CCEGLView::sharedOpenGLView()->getFrameSize();
-    settings.width = evenDimension(frame.width);
-    settings.height = evenDimension(frame.height);
-    geode::log::info("Recording at game resolution {}x{}", settings.width, settings.height);
-
-    settings.fps = static_cast<uint32_t>(std::clamp<int64_t>(intSetting("fps"), 1, 120));
-    settings.codec = static_cast<uint32_t>(protocol::Codec::AV1);
-    settings.quality = static_cast<uint32_t>(std::clamp<int64_t>(intSetting("global-quality"), 1, 51));
-    settings.asyncDepth = static_cast<uint32_t>(std::clamp<int64_t>(intSetting("async-depth"), 1, 64));
-    settings.bDepth = static_cast<uint32_t>(std::clamp<int64_t>(intSetting("b-depth"), 1, 4));
-
-    // Users choose seconds; the wire protocol carries frames for ffmpeg -g.
-    auto keyframeSeconds = std::clamp(doubleSetting("keyframe-seconds"), 0.5, 10.0);
-    settings.gop = std::min<uint32_t>(
-        10000, std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(settings.fps * keyframeSeconds)))
-    );
-
-    auto layout = tileLayout(stringSetting("tile-layout"));
-    settings.tileColumns = layout.first;
-    settings.tileRows = layout.second;
-    settings.tileGroups = 1; // Kept internal; tile layout alone is enough.
-    settings.queueDepth = static_cast<uint32_t>(
-        std::clamp<int64_t>(intSetting("frame-queue-depth"), 1, 8)
-    );
-    settings.flags = protocol::FrameFlags::None;
-    settings.audioEnabled = boolSetting("record-audio");
-    settings.debugTiming = boolSetting("debug-timing");
-    // Snapshot the per-frame auto-stop/visual settings with the session. The
-    // game hooks then read these without touching Mod storage every frame.
-    settings.endscreenSeconds = std::clamp(doubleSetting("endscreen-seconds"), 0.0, 30.0);
-    settings.autoStopOnMusic = stringSetting("auto-stop-mode") == "Delay + music end";
-    settings.forceTps = boolSetting("force-tps");
-    settings.hidePreview = boolSetting("hide-preview");
-    settings.port = static_cast<uint16_t>(std::clamp<int64_t>(intSetting("ipc-port"), 1024, 65535));
-    // PCM uses the adjacent port on the same loopback interface. Keep the
-    // pair adjacent so users only need to configure one port.
-    settings.audioPort = settings.port == 65535
-        ? static_cast<uint16_t>(settings.port - 1)
-        : static_cast<uint16_t>(settings.port + 1);
-    settings.helperPath = stringSetting("helper-path");
-    settings.ffmpegPath = stringSetting("ffmpeg-path");
-    settings.device = stringSetting("vaapi-device");
-
-    std::random_device random;
-    settings.token = (static_cast<uint64_t>(random()) << 32) | random();
-    if (settings.token == 0) settings.token = 1;
-
-    auto name = sanitizeLevelName(playLayer->m_level->m_levelName);
-    auto id = playLayer->m_level->m_levelID.value();
-    auto directory = stringSetting("output-directory");
-    while (!directory.empty() && directory.back() == '/') directory.pop_back();
-    settings.output = directory + "/" + name + "_" + std::to_string(id) + ".mp4";
-
     std::string error;
-    if (!Recorder::get().start(settings, error)) {
+    if (!startRecordingWithOverrides({}, error)) {
         notify("Recorder failed: " + error, geode::NotificationIcon::Error);
         return;
     }
@@ -267,6 +211,135 @@ void consumePendingRecord() {
 
 } // namespace
 
+namespace vaapi_recorder {
+
+RecorderSettings buildRecorderSettings(GJGameLevel* level, SessionOverrides const& overrides) {
+    RecorderSettings settings;
+
+    // Always capture the game's real framebuffer so the video matches what the
+    // player sees. Resizing the design resolution for a manual output size
+    // cropped or letterboxed the preview and complicated UI placement.
+    auto frame = cocos2d::CCEGLView::sharedOpenGLView()->getFrameSize();
+    settings.width = evenDimension(frame.width);
+    settings.height = evenDimension(frame.height);
+    geode::log::info("Recording at game resolution {}x{}", settings.width, settings.height);
+
+    auto fps = static_cast<uint32_t>(std::clamp<int64_t>(intSetting("fps"), 1, 120));
+    settings.fps = overrides.fps
+        ? std::clamp<uint32_t>(*overrides.fps, 1, 120)
+        : fps;
+    settings.codec = static_cast<uint32_t>(protocol::Codec::AV1);
+    auto quality = static_cast<uint32_t>(std::clamp<int64_t>(intSetting("global-quality"), 1, 51));
+    settings.quality = overrides.quality
+        ? std::clamp<uint32_t>(*overrides.quality, 1, 51)
+        : quality;
+    auto asyncDepth = static_cast<uint32_t>(std::clamp<int64_t>(intSetting("async-depth"), 1, 64));
+    settings.asyncDepth = overrides.asyncDepth
+        ? std::clamp<uint32_t>(*overrides.asyncDepth, 1, 64)
+        : asyncDepth;
+    auto bDepth = static_cast<uint32_t>(std::clamp<int64_t>(intSetting("b-depth"), 1, 4));
+    settings.bDepth = overrides.bDepth ? std::clamp<uint32_t>(*overrides.bDepth, 1, 4) : bDepth;
+
+    // Users choose seconds; the wire protocol carries frames for ffmpeg -g.
+    auto keyframeSeconds = std::clamp(
+        overrides.keyframeSeconds.value_or(doubleSetting("keyframe-seconds")), 0.5, 10.0
+    );
+    settings.gop = overrides.gop
+        ? std::clamp<uint32_t>(*overrides.gop, 1, 10000)
+        : std::min<uint32_t>(
+            10000,
+            std::max<uint32_t>(
+                1, static_cast<uint32_t>(std::lround(settings.fps * keyframeSeconds))
+            )
+        );
+
+    auto layout = tileLayout(overrides.tileLayout.value_or(stringSetting("tile-layout")));
+    settings.tileColumns = layout.first;
+    settings.tileRows = layout.second;
+    settings.tileGroups = 1; // Kept internal; tile layout alone is enough.
+    auto queueDepth = static_cast<uint32_t>(
+        std::clamp<int64_t>(intSetting("frame-queue-depth"), 1, 8)
+    );
+    settings.queueDepth = overrides.queueDepth
+        ? std::clamp<uint32_t>(*overrides.queueDepth, 1, 8)
+        : queueDepth;
+    settings.flags = protocol::FrameFlags::None;
+    settings.audioEnabled = overrides.audioEnabled.value_or(boolSetting("record-audio"));
+    settings.debugTiming = overrides.debugTiming.value_or(boolSetting("debug-timing"));
+    // Snapshot the per-frame auto-stop/visual settings with the session. The
+    // game hooks then read these without touching Mod storage every frame.
+    settings.endscreenSeconds = std::clamp(
+        overrides.endscreenSeconds.value_or(doubleSetting("endscreen-seconds")), 0.0, 30.0
+    );
+    settings.autoStopOnMusic = overrides.autoStopOnMusic.value_or(
+        stringSetting("auto-stop-mode") == "Delay + music end"
+    );
+    settings.forceTps = overrides.forceTps.value_or(boolSetting("force-tps"));
+    settings.hidePreview = overrides.hidePreview.value_or(boolSetting("hide-preview"));
+    auto port = static_cast<uint16_t>(std::clamp<int64_t>(intSetting("ipc-port"), 1024, 65535));
+    settings.port = overrides.port
+        ? static_cast<uint16_t>(std::clamp<int32_t>(*overrides.port, 1024, 65535))
+        : port;
+    // PCM uses the adjacent port on the same loopback interface. Keep the
+    // pair adjacent so users only need to configure one port.
+    settings.audioPort = settings.port == 65535
+        ? static_cast<uint16_t>(settings.port - 1)
+        : static_cast<uint16_t>(settings.port + 1);
+    settings.helperPath = overrides.helperPath.value_or(stringSetting("helper-path"));
+    settings.ffmpegPath = overrides.ffmpegPath.value_or(stringSetting("ffmpeg-path"));
+    settings.device = overrides.device.value_or(stringSetting("vaapi-device"));
+
+    std::random_device random;
+    settings.token = (static_cast<uint64_t>(random()) << 32) | random();
+    if (settings.token == 0) settings.token = 1;
+
+    if (overrides.output) {
+        settings.output = *overrides.output;
+    } else {
+        auto name = sanitizeLevelName(level ? level->m_levelName : std::string("level"));
+        auto id = level ? level->m_levelID.value() : 0;
+        auto directory = overrides.outputDirectory.value_or(stringSetting("output-directory"));
+        while (!directory.empty() && directory.back() == '/') directory.pop_back();
+        settings.output = directory + "/" + name + "_" + std::to_string(id) + ".mp4";
+    }
+    return settings;
+}
+
+bool startRecordingWithSettings(RecorderSettings const& settings, std::string& error) {
+    auto& recorder = Recorder::get();
+    if (recorder.isBusy()) {
+        error = "recorder is busy";
+        return false;
+    }
+
+    auto* playLayer = PlayLayer::get();
+    if (!playLayer || !playLayer->m_level) {
+        error = "start a level before recording";
+        return false;
+    }
+
+    resetCaptureTiming();
+    g_diedWhileRecording = false;
+    return recorder.start(settings, error);
+}
+
+bool startRecordingWithOverrides(SessionOverrides const& overrides, std::string& error) {
+    auto* playLayer = PlayLayer::get();
+    auto settings = buildRecorderSettings(playLayer ? playLayer->m_level : nullptr, overrides);
+    return startRecordingWithSettings(settings, error);
+}
+
+void resetCaptureState() {
+    resetCaptureTiming();
+    g_diedWhileRecording = false;
+}
+
+void stopRecordingForPlaytest(bool discard) {
+    stopRecording(discard);
+}
+
+} // namespace vaapi_recorder
+
 class $modify(RecordLevelInfoLayer, LevelInfoLayer) {
     bool init(GJGameLevel* level, bool challenge) {
         if (!LevelInfoLayer::init(level, challenge)) return false;
@@ -308,6 +381,9 @@ class $modify(RecordLevelInfoLayer, LevelInfoLayer) {
 $on_mod(Loaded) {
     Recorder::get().setErrorCallback([](std::string const& error) {
         notify("Recorder error: " + error, geode::NotificationIcon::Error);
+#ifdef VAAPI_PLAYTEST
+        vaapi_recorder::playtest::onRecorderError(error);
+#endif
     });
     Recorder::get().setCompletionCallback(
         [](bool ok, std::string const& message, std::string const& path) {
@@ -317,13 +393,25 @@ $on_mod(Loaded) {
             } else {
                 notify("Recording failed: " + message, geode::NotificationIcon::Error);
             }
+#ifdef VAAPI_PLAYTEST
+            vaapi_recorder::playtest::onRecordingComplete(ok, message, path);
+#endif
         });
     Recorder::get().setStartedCallback([] {
         notify("Recording started.", geode::NotificationIcon::Success);
+#ifdef VAAPI_PLAYTEST
+        vaapi_recorder::playtest::onRecordingStarted();
+#endif
     });
+#ifdef VAAPI_PLAYTEST
+    vaapi_recorder::playtest::onModLoaded();
+#endif
 }
 
 $on_game(Loaded) {
+#ifdef VAAPI_PLAYTEST
+    vaapi_recorder::playtest::onGameLoaded();
+#endif
     listenForKeybindSettingPresses("record-keybind",
         [](Keybind const&, bool down, bool repeat, double) {
             if (!down || repeat) return;
@@ -379,6 +467,9 @@ class $modify(GameLayerHook, GJBaseGameLayer) {
         // Fallback in case the scene-transition hook runs before PlayLayer::get()
         // is populated. Guarded by the pending flag, so it starts only once.
         consumePendingRecord();
+#ifdef VAAPI_PLAYTEST
+        vaapi_recorder::playtest::onGameUpdate(dt);
+#endif
         if (!Recorder::get().isRecording() || m_gameState.m_currentProgress <= 0) {
             GJBaseGameLayer::update(dt);
             return;
@@ -419,6 +510,9 @@ class $modify(GameLayerHook, GJBaseGameLayer) {
             g_capturing = true;
             Recorder::get().captureFrame(PlayLayer::get());
             g_capturing = false;
+#ifdef VAAPI_PLAYTEST
+            vaapi_recorder::playtest::onCapturedFrame();
+#endif
         }
 
         GJBaseGameLayer::update(dt);
@@ -436,6 +530,9 @@ class $modify(PlayLayerHook, PlayLayer) {
     void onEnterTransitionDidFinish() {
         PlayLayer::onEnterTransitionDidFinish();
         consumePendingRecord();
+#ifdef VAAPI_PLAYTEST
+        vaapi_recorder::playtest::onPlayLayerEntered();
+#endif
     }
 
     void onQuit() {
@@ -443,6 +540,9 @@ class $modify(PlayLayerHook, PlayLayer) {
         g_diedWhileRecording = false;
         // Leaving the level throws away the attempt: no MP4, no status file.
         ::stopRecording(true);
+#ifdef VAAPI_PLAYTEST
+        vaapi_recorder::playtest::onQuit();
+#endif
         PlayLayer::onQuit();
     }
 
@@ -450,6 +550,9 @@ class $modify(PlayLayerHook, PlayLayer) {
         g_diedWhileRecording = false;
         PlayLayer::levelComplete();
         g_levelDone = true;
+#ifdef VAAPI_PLAYTEST
+        vaapi_recorder::playtest::onLevelComplete();
+#endif
     }
 
     void destroyPlayer(PlayerObject* player, GameObject* object) {

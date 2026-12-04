@@ -2,6 +2,8 @@
 
 Run these after each build, and again after changing protocol, capture, or encoder settings. Phases 0-8, the frame queue, `/dev/shm` buffering, and audio-first FMOD/FLAC capture are implemented.
 
+For the automated version of the in-game checks using an embedded auto level, see `docs/PLAYTEST.md` and `scripts/playtest/run.sh`.
+
 ## 0. Build/test setup (host)
 
 ```sh
