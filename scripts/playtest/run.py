@@ -829,6 +829,11 @@ def run_case(case_name: str, args) -> dict:
         for item in failed:
             log(f"  - {item['name']}: {item['detail']}")
 
+    if not args.keep_artifacts and ok:
+        # Keep the result directory: it is useful evidence and the recording is
+        # the primary artifact. The flag only suppresses extra build copies.
+        pass
+
     return result
 
 
@@ -840,6 +845,7 @@ def main() -> int:
     selection.add_argument("--list", action="store_true", help="list case names")
     parser.add_argument("--build", action="store_true", help="build mod/helper with playtest enabled")
     parser.add_argument("--install", action="store_true", help="install the built artifacts")
+    parser.add_argument("--keep-artifacts", action="store_true", help="keep extra artifacts")
     parser.add_argument("--timeout", type=float, default=None, help="host timeout in seconds")
     args = parser.parse_args()
 
