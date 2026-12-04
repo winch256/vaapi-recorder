@@ -1,6 +1,6 @@
 # VAAPI Recorder — Ordered Roadmap
 
-Status: **proposed**, based on v0.9.1 / protocol v8.
+Status: **Phase 1 complete**, based on v0.9.1 / protocol v9.
 
 This is the execution plan for hardening and improving the recorder. It supersedes
 the informal "next steps" list in `ARCHITECTURE.md` and `DESIGN.md`; keep those as
@@ -75,6 +75,25 @@ Every later phase must name which number it improves or which failure it removes
 **Goal:** make the helper's outcome deterministic and impossible to leave a partial
 file, an orphan, or a `std::terminate`.
 
+### Result (2026-12-03)
+
+Protocol v9 is implemented in `shared/protocol.hpp`, the helper, the mod IPC, and
+the self-test client. `FINAL` now carries `FinishRequest { frames, audioSamples }`
+and the audio `Final` carries the final sample index. The helper publishes only on
+`Completed` + matching counts + a clean ffmpeg exit; EOF, watchdog expiry, signals,
+and count mismatches discard the RAM attempt without writing an MP4, status, or
+log artifact. Process waits are bounded (`ffmpeg` 5 s discard / 15 s finalize,
+mux 60 s, `ffprobe` 30 s) and escalate to `SIGKILL`; `ffprobe` stdout reads are
+also deadline-bound.
+
+The extended matrix passes **16/16** both direct and with `USE_FLATPAK=1`:
+the six encoder shapes plus abort, both drop-without-final variants, kill-after,
+hung-client, both count-mismatch variants, reset-path failure, invalid-setting
+rejection, and the `/dev/shm` leftover check. This removes the Phase 0 baseline
+defects (video-only EOF publish, discard-path `std::terminate`, unbounded
+post-handshake waits) rather than improving an existing latency row.
+
+
 ### Current defects this removes
 
 - After `audioThread` starts, several discard-handler error paths `return` while the
@@ -89,27 +108,27 @@ file, an orphan, or a `std::terminate`.
 
 ### Tasks
 
-- [ ] Introduce a `Session` RAII object in the helper owning: video/audio sockets,
+- [x] Introduce a `Session` RAII object in the helper owning: video/audio sockets,
       `audioThread`, `EncoderProcess`, `RamAttempt`, `SharedAudioState`, planned
       output/status paths. One destructor performs deterministic teardown.
-- [ ] Replace `failed` flags with an `Outcome` enum:
+- [x] Replace `failed` flags with an `Outcome` enum:
       `Completed`, `AbortedByClient`, `StreamError`, `EncoderError`, `Canceled`.
-- [ ] **Commit rule:** publish only on `Completed`, which requires an explicit
+- [x] **Commit rule:** publish only on `Completed`, which requires an explicit
       `FINAL`, a successful encoder exit, and matching counts. EOF, partial reads,
       watchdog expiry, and signals map to abort/no-publish.
-- [ ] Protocol v9 (see `PROTOCOL.md` and "Protocol changes" below): `FINAL` carries
+- [x] Protocol v9 (see `PROTOCOL.md` and "Protocol changes" below): `FINAL` carries
       the expected video frame count and audio sample count; audio `FINAL` carries its
       sample index. The helper validates them against what it received/buffered.
-- [ ] Add a post-connection watchdog:
+- [x] Add a post-connection watchdog:
       - `SO_RCVTIMEO` on video and audio sockets.
       - Liveness timestamp updated by each frame/control/PCM message.
       - Abort after a configurable quiet period; disable/extend it while ffmpeg is
         still finalizing after `FINAL`.
-- [ ] Bound process waits: `waitpid` with timeout then `SIGKILL`; handle `SIGTERM`
+- [x] Bound process waits: `waitpid` with timeout then `SIGKILL`; handle `SIGTERM`
       and `SIGINT` by aborting cleanly and removing `/dev/shm` artifacts.
-- [ ] Ensure every diagnostic/status write follows the existing "no artifacts for an
+- [x] Ensure every diagnostic/status write follows the existing "no artifacts for an
       explicit abort" rule; centralize it in the `Session` teardown.
-- [ ] Extend `scripts/helper-selftest.py` with cases:
+- [x] Extend `scripts/helper-selftest.py` with cases:
       - `--drop-without-final` (video-only and audio-enabled): no MP4/status/log.
       - `--kill-after N`: client disappears mid-stream; no publish, no orphan.
       - `--hung-client`: connect/handshake, then stop reading; helper aborts within
@@ -117,7 +136,7 @@ file, an orphan, or a `std::terminate`.
       - `--final-count-mismatch`: helper rejects and publishes nothing.
       - reset-path failure coverage (simulate helper-side restart failure if
         practical; otherwise unit-test the outcome mapping).
-- [ ] Add `scripts/run-helper-tests.sh` to run the full matrix with fresh output
+- [x] Add `scripts/run-helper-tests.sh` to run the full matrix with fresh output
       paths and assert no leftover `/dev/shm/vaapi-recorder-*` files.
 
 ### Acceptance

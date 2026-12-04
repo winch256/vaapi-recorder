@@ -4,7 +4,7 @@ Canonical narrative spec for the mod ↔ helper protocol. The executable source 
 truth is `shared/protocol.hpp`; update both together. `scripts/helper-selftest.py`
 contains an independent client implementation and must stay in sync.
 
-Current version: **v8**. A planned v9 delta is described at the end.
+Current version: **v9**. The v9 commit/count delta is described below.
 
 ## Transport
 
@@ -23,7 +23,7 @@ Current version: **v8**. A planned v9 delta is described at the end.
 | Name | Value | Meaning |
 |---|---:|---|
 | `kMagic` | `0x57415231` (`"WAR1"`) | handshake magic |
-| `kVersion` | `8` | current protocol version |
+| `kVersion` | `9` | current protocol version |
 | `kStatusMagic` | `0x57415354` (`"WAST"`) | final-status magic |
 | `kAckAccepted` | `1` | ack accepted |
 | `kAckRejected` | `0` | ack rejected |
@@ -115,8 +115,21 @@ Control messages are zero-size unless noted:
 - `kAbortFrameIndex`: zero-size. Discards the whole session; the helper kills
   ffmpeg, removes `/dev/shm` artifacts, and exits without publishing or writing a
   status file.
-- `kFinalFrameIndex`: zero-size. Graceful stop; the helper drains, finalizes, muxes,
-  publishes, writes status, and sends `FinalStatus`. (v9 adds expected counts here.)
+- `kFinalFrameIndex`: followed by a `FinishRequest` payload (`size == 12`). This is
+  the only message that may commit a recording. The helper drains, validates the
+  expected counts, finalizes, muxes, publishes, writes status, and sends
+  `FinalStatus`. A zero-size `FINAL` is rejected.
+
+### FinishRequest — 12 bytes (FINAL payload)
+
+| Field | Type | Notes |
+|---|---|---|
+| `frames` | `u32` | expected video frame count for this attempt |
+| `audioSamples` | `u64` | expected audio sample frames for this attempt; `0` when audio is disabled |
+
+Sent as the payload of the `kFinalFrameIndex` video control. The helper publishes
+only when `frames` matches the frames it actually wrote to the encoder and
+`audioSamples` matches both the audio `Final` index and its buffered sample count.
 
 ### Audio header — 20 bytes
 
@@ -133,14 +146,14 @@ Control messages are zero-size unless noted:
 |---:|---|---|
 | `0` | `Pcm` | interleaved `f32le`, `channels` per frame |
 | `1` | `Reset` | truncate buffered PCM, set generation, restart sample clock |
-| `2` | `Final` | audio fully drained; helper may mux after video finishes |
+| `2` | `Final` | audio fully drained; `sampleIndex` is the final sample count |
 | `3` | `Abort` | discard the whole session |
 
 `sampleIndex` is a frame count (not bytes) from the start of the current attempt.
 The helper writes received PCM to a `/dev/shm` file, drops stale generation or
 already-written samples, records forward gaps without padding silence, and never
-resamples. In v8 the audio `Final` payload carries `sampleIndex == 0`; v9 will carry
-the final count.
+resamples. In v9 the audio `Final` carries the final sample count in `sampleIndex`;
+`size` must be `0`.
 
 ### FinalStatus — 1304 bytes (video connection, after final)
 
@@ -159,7 +172,7 @@ the final count.
 The path in `FinalStatus` is authoritative: the helper may have picked a different
 `_N` name while the recording was buffered in RAM.
 
-## Connection and session flow (v8)
+## Connection and session flow (v9)
 
 1. Helper validates argv, creates the output directory, plans the first output path,
    binds the video listener on `127.0.0.1:ipc-port`, and waits up to 20 s for a
@@ -179,16 +192,20 @@ The path in `FinalStatus` is authoritative: the helper may have picked a differe
 8. On death/respawn the mod sends `kResetFrameIndex` + generation on video and a
    `Reset` on audio. The helper pauses audio, kills ffmpeg, clears the RAM files,
    resets the PCM buffer, restarts ffmpeg, and acks a new planned path.
-9. On stop the mod sends `kFinalFrameIndex` on video and `Final` on audio. The helper
-   closes ffmpeg stdin, waits for it, joins the audio reader, probes one decoded
-   frame, normalizes the AV1 crop (`clap`), muxes FLAC by sample timing (no
-   `-shortest`), copies the MP4 to storage, writes status, and sends `FinalStatus`.
+9. On stop the mod sends `FinishRequest` under `kFinalFrameIndex` on video and
+   `Final` with the final sample index on audio. The helper closes ffmpeg stdin,
+   waits for it with a bounded timeout, joins the audio reader, validates both
+   counts, probes one decoded frame, normalizes the AV1 crop (`clap`), muxes FLAC
+   by sample timing (no `-shortest`), copies the MP4 to storage, writes status, and
+   sends `FinalStatus`. A missing `FINAL`, EOF, timeout, signal, or count mismatch
+   is an abort: nothing is published.
 10. On abort the mod sends `kAbortFrameIndex` (and `Abort` on audio). The helper
     kills ffmpeg, removes artifacts, and exits without publishing.
 
-Early failures before any client connects write `<planned>.status.json`. Failures
-after the ack write diagnostic `.status.json`/`.ffmpeg.log` files; explicit aborts
-write none.
+Early failures before any client connects write `<planned>.status.json`. Encoder or
+publish failures after the ack write diagnostic `.status.json`/`.ffmpeg.log` files.
+Explicit aborts, EOF/watchdog cancellations, signals, and count mismatches write no
+artifacts at all; the helper log is the only diagnostic.
 
 ## Validation rules
 
@@ -199,21 +216,21 @@ non-zero and ≤ 4; tile groups are 1–16; and audio is either fully disabled o
 rate in 8000–192000 with 1–8 channels. The audio handshake must also match the video
 handshake's token, rate, and channel count.
 
-## Versioning and known v8 defect
+## Versioning and commit rule (v9)
 
 Bump `kVersion` for any layout or semantic change; both sides must reject a mismatch.
 
-A known v8 defect: a video-socket EOF without an explicit `FINAL` does not set the
-helper's `failed` flag. In video-only sessions that can fall through to publishing a
-partial file. Audio-enabled sessions happen to be saved because the audio reader
-marks failure on EOF. v9 makes the commit rule explicit:
+v9 makes the commit rule explicit:
 
 - `kVersion = 9`.
 - `FINAL` carries the expected video frame count and audio sample count; the helper
-  validates them against what it received/buffered.
+  validates them against the frames it wrote and the PCM it buffered.
 - Audio `Final` carries the final sample index.
 - Publish only on explicit `FINAL` with matching counts and a successful encoder
-  exit. EOF, partial reads, watchdog expiry, and signals are aborts.
-- A count/version mismatch is an error, never a silent publish.
+  exit. EOF, partial reads, watchdog expiry, signals, and count mismatch are aborts.
+- A count/version mismatch is an error, never a silent publish. It leaves no MP4,
+  status, or log artifact.
+- Post-connection reads use `SO_RCVTIMEO` and a quiet-period watchdog; process
+  waits (`ffmpeg`, `ffprobe`, mux) are bounded and escalate to `SIGKILL`.
 
 See `ROADMAP.md` Phase 1 for the implementation plan.

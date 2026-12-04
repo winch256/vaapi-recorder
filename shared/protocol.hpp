@@ -5,7 +5,7 @@
 namespace vaapi_recorder::protocol {
 
 constexpr uint32_t kMagic = 0x57415231;        // "WAR1"
-constexpr uint32_t kVersion = 8;               // dedicated audio stream + generation controls
+constexpr uint32_t kVersion = 9;               // FINAL carries expected frame/sample counts
 constexpr uint8_t kAckAccepted = 1;
 constexpr uint8_t kAckRejected = 0;
 constexpr uint32_t kFinalFrameIndex = 0xFFFFFFFFu;
@@ -66,6 +66,15 @@ struct FrameHeader {
     uint32_t type = static_cast<uint32_t>(MessageType::Video);
 };
 static_assert(sizeof(FrameHeader) == 12, "FrameHeader must be exactly 12 bytes");
+
+// v9: the FINAL video control carries the expected video frame count and the
+// expected audio sample count. The helper publishes only when both match what
+// it actually received/buffered; socket EOF or a mismatch is never a commit.
+struct FinishRequest {
+    uint32_t frames = 0;
+    uint64_t audioSamples = 0;
+};
+static_assert(sizeof(FinishRequest) == 12, "FinishRequest must be exactly 12 bytes");
 
 // Sent on the dedicated audio connection after the video handshake. The helper
 // validates it against the video stream's audio settings before accepting PCM.

@@ -66,13 +66,18 @@ ffprobe -v error -show_entries \
 
 `codec_name=av1`, `codec_type=video`, `640x360`, `nb_frames=120`, `duration=2.0`; also `codec_name=flac`, `codec_type=audio`, `sample_rate=48000`, `channels=2`, `duration=2.0`. The client generates a 440 Hz sine so audio is easy to identify. The client also verifies the ack path, the final status path over TCP, and that the final file exists on storage.
 
-Additional v8 cases, each with a fresh output path and helper process:
+Additional protocol v9 cases, each with a fresh output path and helper process:
 
 * `--audio-lead`: all PCM is sent before the first video frame. It must still succeed with 96,000 samples and no `gap` in the helper log; this proves audio is not paced by frame index.
 * `--no-audio`: the helper must not open the PCM socket and the MP4 must have no audio stream.
 * `--abort`: no MP4, `.status.json`, or `.ffmpeg.log` may be created, and the helper log must say `recording aborted`.
 * Abort before the PCM client connects (e.g. video handshake followed immediately by `index=0xFFFFFFFD`): the helper must exit silently with `recording aborted before PCM client connected` and still leave no artifacts.
 * `--reset-after 30 --reset-after 60`: only the final 60 frames/48,000 samples survive, with two `discarding attempt` lines.
+* `--drop-without-final` (audio on and video-only): both sockets close without `FINAL`; the helper must publish nothing and leave no MP4/status/log artifact.
+* `--kill-after N`: the client disappears mid-stream; no publish, no orphan, no `/dev/shm` leftovers.
+* `--hung-client`: the client handshakes and then stops sending; the helper aborts within `--watchdog-seconds` and leaves no artifacts.
+* `--final-count-mismatch frames|audio`: the helper rejects the `FINAL`, reports the mismatch, and publishes nothing.
+* `--test-fail-restart --reset-after N`: simulates a helper-side encoder restart failure; the helper exits non-zero without `std::terminate` or a partial MP4.
 
 Run the whole matrix, including the checks in section 3 that are scripted, with:
 

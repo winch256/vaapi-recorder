@@ -1,4 +1,4 @@
-# Runtime Architecture (v8)
+# Runtime Architecture (v9)
 
 Wire format, message layouts, and session flow: see `PROTOCOL.md`. This document
 covers the runtime process/data-flow design.
@@ -13,7 +13,7 @@ covers the runtime process/data-flow design.
 │  │ Geode + wing.vaapi-recorder       │          │ vaapi-recorder-helper (native ELF)   │  │
 │  │                                   │  spawn   │                                      │  │
 │  │ button/keybind → start()          ├─────────►│ bind 127.0.0.1:27183 (video)         │  │
-│  │   → v8 handshake + output path    │   TCP    │ bind 127.0.0.1:27184 (PCM)           │  │
+│  │   → v9 handshake + output path    │   TCP    │ bind 127.0.0.1:27184 (PCM)           │  │
 │  │   ← Ack with planned path         │◄─────────┤ plan free output path                │  │
 │  │ FMOD DSP → lock-free ring ────────┼─ TCP PCM►│ sample-indexed f32le → RAM PCM file   │  │
 │  │ FBO capture + glReadPixels        ├─────────►│ RGBA frames → ffmpeg stdin           │  │
@@ -62,12 +62,12 @@ When `force-tps` is enabled, `CCScheduler::update` consumes real elapsed time in
 * **Game/main thread:** hooks, FBO render, `glReadPixels`, reserving/publishing ring slots. Never touches a socket and never waits on the worker.
 * **FMOD audio thread:** calls the pass-through DSP, copies interleaved stereo PCM into the session's lock-free `AudioQueue`, and never allocates or waits on IPC.
 * **Video worker:** one detached thread owns the Winsock2 video socket and frame queue. It sends real or duplicate video frames, handles discard controls/acks, then waits for final status.
-* **Audio worker:** a second detached thread owns the dedicated PCM socket and scratch buffer. It waits for the first-frame gate, then drains the ring continuously, sends sample-indexed chunks, applies generation resets, and finally drains the DSP tail and sends the audio final marker. A shared-pointer session keeps buffers alive until both workers finish.
+* **Audio worker:** a second detached thread owns the dedicated PCM socket and scratch buffer. It waits for the first-frame gate, then drains the ring continuously, sends sample-indexed chunks, applies generation resets, and finally drains the DSP tail and sends the audio final marker with the final sample count. A shared-pointer session keeps buffers alive until both workers finish.
 * **Helper process:** one thread reads the video socket, another reads the PCM socket; ffmpeg video encoding runs as a child reading one pipe, then a short second ffmpeg process muxes the RAM video and PCM in RAM.
 
 ## Direct encoding settings
 
-The settings menu passes these values to the helper in the v8 handshake and on the command line:
+The settings menu passes these values to the helper in the v9 handshake and on the command line:
 
 | Setting | ffmpeg/VAAPI option | Default | Range/values |
 |---|---|---:|---|
@@ -76,7 +76,7 @@ The settings menu passes these values to the helper in the v8 handshake and on t
 | B-frame Depth | `-b_depth` | 1 | 1-4 |
 | Keyframe Interval | `-g` | 120 frames (2 s at 60 fps) | 0.5-10 seconds, converted by Output FPS |
 | Tile Layout | `-tiles` + internal `-tile_groups 1` | Auto | Auto, 2x1, 2x2, 4x2 |
-| Record Game Audio | v8 handshake rate/channels + audio socket, `-c:a flac -sample_fmt s32` | On | stereo PCM from FMOD master mix |
+| Record Game Audio | v9 handshake rate/channels + audio socket, `-c:a flac -sample_fmt s32` | On | stereo PCM from FMOD master mix |
 
 Rate control stays fixed at CQP. `0` is not exposed for `-global_quality` because ffmpeg treats it as unset. `-low_power` is deliberately excluded: Mesa reports no usable AV1 entrypoint for it on RDNA3 here. Other AV1 VAAPI options are intentionally not in the UI because they are low-level, ineffective in CQP, or need a different rate-control design.
 
@@ -86,18 +86,20 @@ Rate control stays fixed at CQP. `0` is not exposed for `-global_quality` becaus
 |---|---|
 | Helper cannot bind/port busy | Status JSON written; mod shows an error notification. |
 | Handshake rejected | Helper sends rejected ack; mod reports error. |
-| Socket error mid-recording | Mod stops capture and reports an error; RAM video is discarded, so no partial MP4 is stored (diagnostic `.status.json`/`.ffmpeg.log` may remain). |
+| Socket error mid-recording | Mod stops capture and reports an error; the helper discards the RAM video and leaves no MP4, status, or log artifact. |
+| Client goes quiet / watchdog expiry | Helper aborts within the quiet-period timeout; no MP4, status, or log artifact. |
+| `FINAL` count mismatch | Helper rejects the commit, reports over the live socket, and leaves no artifact. |
 | Audio socket error | Audio worker requests a full abort; both streams are discarded and no MP4 is published. |
 | Abort before PCM handshake | Helper watches the video socket while waiting for audio and exits silently, leaving no MP4, status, or log artifacts. |
 | Discard control fails | Helper sends a rejected ack or closes; mod stops capture and shows an error. |
-| ffmpeg exits non-zero | Helper sends reason + ffmpeg exit code; mod shows an error popup with the log path. |
-| Audio mux fails | Video encode result is discarded; helper reports the mux error and no partial MP4 is stored. |
+| ffmpeg exits non-zero | Helper sends reason + ffmpeg exit code and writes diagnostic `.status.json`/`.ffmpeg.log`; mod shows an error popup with the log path. |
+| Audio mux fails | Video encode result is discarded; helper reports the mux error and no partial MP4 is stored (diagnostic files may remain). |
 | GD crashes/quits | Hooks stop the session; helper's idle timeout cleans up orphans. |
 | File already exists | Helper plans `<name>_2.mp4`, `_3.mp4`, … in the ack and copies the finalized video+audio MP4 there, returning the actual path in `FinalStatus`. |
 
 ## Extension points
 
 * **Performance:** the bounded frame queue and `/dev/shm` video/audio buffering are in place; PBO-backed async readback is the next frame-capture optimization.
-* **Audio:** v8 makes PCM authoritative: a pass-through DSP feeds a lock-free ring, a dedicated socket carries monotonic sample-indexed chunks, and the helper muxes 32-bit FLAC by sample timing. Source-track separation is out of scope.
+* **Audio:** v9 makes PCM authoritative: a pass-through DSP feeds a lock-free ring, a dedicated socket carries monotonic sample-indexed chunks, and the helper muxes 32-bit FLAC by sample timing. Source-track separation is out of scope.
 * **Session abort:** leaving a level sends `kAbortFrameIndex`; the helper kills ffmpeg, deletes the `/dev/shm` buffers and exits without publishing a video or status file. This is distinct from the respawn discard, which restarts ffmpeg inside the same session.
 * **Other codecs:** would require reintroducing codec selection and protocol validation; intentionally out of scope for this prototype.

@@ -32,6 +32,29 @@ namespace {
 
 using namespace vaapi_recorder::protocol;
 
+// Async-signal-safe cancellation flag. readExact() checks it between syscalls,
+// and the signal handlers are installed without SA_RESTART so a blocked read or
+// select wakes up promptly.
+volatile std::sig_atomic_t g_cancelRequested = 0;
+
+void handleSignal(int) {
+    g_cancelRequested = 1;
+}
+
+void installSignalHandlers() {
+    struct sigaction action {};
+    action.sa_handler = handleSignal;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    ::sigaction(SIGTERM, &action, nullptr);
+    ::sigaction(SIGINT, &action, nullptr);
+}
+
+int64_t nowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 struct Options {
     uint16_t port = 0;
     uint16_t audioPort = 0;
@@ -51,6 +74,8 @@ struct Options {
     std::string ffmpeg = "/usr/bin/ffmpeg";
     std::string device = "/dev/dri/renderD128";
     bool debugTiming = false;
+    int watchdogSeconds = 30; // post-connection quiet-period abort; 0 disables
+    bool testFailRestart = false; // test-only fault injection for the reset path
 };
 
 using SteadyClock = std::chrono::steady_clock;
@@ -139,18 +164,27 @@ bool parseArgs(int argc, char** argv, Options& out) {
             out.device = argv[i];
         } else if (key == "--debug-timing") {
             out.debugTiming = true;
+        } else if (key == "--watchdog-seconds") {
+            if (!next(i)) return false;
+            int seconds = std::atoi(argv[i]);
+            if (seconds < 0 || seconds > 3600) return false;
+            out.watchdogSeconds = seconds;
+        } else if (key == "--test-fail-restart") {
+            out.testFailRestart = true;
         } else if (key == "--help") {
             std::fprintf(stderr,
                 "usage: vaapi-recorder-helper --port N --audio-port N --token N "
                 "--width N --height N --fps N --global-quality N --async-depth N "
                 "--b-depth N --gop N --output PATH [--tiles CxR] [--tile-groups N] "
-                "[--codec N] [--ffmpeg PATH] [--device PATH] [--debug-timing]\n"
+                "[--codec N] [--ffmpeg PATH] [--device PATH] [--debug-timing] "
+                "[--watchdog-seconds N]\n"
                 "  global-quality: 1-51 CQP value (0 means unset)\n"
                 "  async-depth:    1-64\n"
                 "  b-depth:        1-4\n"
                 "  gop:            1-10000 keyframe interval in frames\n"
                 "  tiles:          optional CxR, e.g. 2x2; 0x0 or omitted = auto\n"
-                "  audio:          f32le rate/channels arrive in the v8 audio handshake\n");
+                "  watchdog:       quiet-period abort in seconds; 0 disables\n"
+                "  audio:          f32le rate/channels arrive in the v9 audio handshake\n");
             std::exit(0);
         } else {
             logLine("warn", "unknown argument: " + key);
@@ -176,15 +210,26 @@ bool readExact(int fd, void* buffer, size_t length) {
     auto* bytes = static_cast<uint8_t*>(buffer);
     size_t done = 0;
     while (done < length) {
+        if (g_cancelRequested) return false;
         ssize_t got = ::read(fd, bytes + done, length - done);
         if (got == 0) return false;
         if (got < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                if (g_cancelRequested) return false;
+                continue;
+            }
+            // SO_RCVTIMEO expiry is a failed read, never a commit.
             return false;
         }
         done += static_cast<size_t>(got);
     }
     return true;
+}
+
+bool setReceiveTimeout(int fd, int seconds) {
+    timeval tv{};
+    tv.tv_sec = seconds > 0 ? seconds : 1;
+    return ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0;
 }
 
 bool writeAll(int fd, const void* buffer, size_t length) {
@@ -295,7 +340,10 @@ AudioWaitResult waitForAudioClient(int listener, int videoClient, int timeoutSec
     timeval tv{timeoutSeconds, 0};
     const int ready = ::select(std::max(listener, videoClient) + 1, &readfds,
                                nullptr, nullptr, &tv);
-    if (ready < 0) return AudioWaitResult::Error;
+    if (ready < 0) {
+        if (errno == EINTR && g_cancelRequested) return AudioWaitResult::Canceled;
+        return AudioWaitResult::Error;
+    }
     if (ready == 0) return AudioWaitResult::Timeout;
     if (FD_ISSET(listener, &readfds)) return AudioWaitResult::Ready;
 
@@ -384,6 +432,8 @@ struct SharedAudioState {
     std::atomic<bool> aborted{false};
     std::atomic<bool> done{false};
     std::atomic<bool> failed{false};
+    std::atomic<bool> sawFinal{false};
+    std::atomic<uint64_t> finalSampleIndex{0};
     uint64_t writtenSamples = 0; // guarded by mutex
     uint64_t staleSamples = 0;   // guarded by mutex
     uint64_t gapSamples = 0;     // guarded by mutex
@@ -443,14 +493,15 @@ bool writePcmChunk(SharedAudioState& audio, uint32_t generation, uint64_t sample
     return true;
 }
 
-void audioReader(int client, const Handshake& videoHandshake,
-                 const std::string& outputPath, SharedAudioState& audio) {
+void audioReader(int client, int videoClient, const Handshake& videoHandshake,
+                 const std::string& outputPath, SharedAudioState& audio,
+                 std::atomic<int64_t>& lastActivityMs) {
+    auto touch = [&] { lastActivityMs.store(nowMs(), std::memory_order_release); };
     AudioHandshake request{};
     if (!readExact(client, &request, sizeof(request))) {
         logLine("error", "audio handshake was not received");
         audio.failed.store(true, std::memory_order_release);
         audio.done.store(true, std::memory_order_release);
-        ::close(client);
         return;
     }
     const bool valid = request.magic == kMagic && request.version == kVersion &&
@@ -462,7 +513,7 @@ void audioReader(int client, const Handshake& videoHandshake,
         logLine("error", "invalid audio handshake");
         audio.failed.store(true, std::memory_order_release);
         audio.done.store(true, std::memory_order_release);
-        ::close(client);
+        if (videoClient >= 0) ::shutdown(videoClient, SHUT_RDWR);
         return;
     }
 
@@ -471,20 +522,34 @@ void audioReader(int client, const Handshake& videoHandshake,
     for (;;) {
         AudioHeader header{};
         if (!readExact(client, &header, sizeof(header))) {
-            if (!audio.stop.load(std::memory_order_acquire)) {
+            if (!audio.stop.load(std::memory_order_acquire) &&
+                !audio.aborted.load(std::memory_order_acquire)) {
                 logLine("error", "audio stream closed before its final marker");
                 audio.failed.store(true, std::memory_order_release);
+                if (videoClient >= 0) ::shutdown(videoClient, SHUT_RDWR);
             }
             break;
         }
+        touch();
         const auto type = static_cast<AudioMessageType>(header.type);
-        if (type == AudioMessageType::Abort) {
+        if (type == AudioMessageType::Abort && header.size == 0) {
             audio.aborted.store(true, std::memory_order_release);
             audio.stop.store(true, std::memory_order_release);
+            if (videoClient >= 0) ::shutdown(videoClient, SHUT_RDWR);
             break;
         }
-        if (type == AudioMessageType::Final) break;
-        if (type == AudioMessageType::Reset) {
+        if (type == AudioMessageType::Final) {
+            if (header.size != 0) {
+                logLine("error", "invalid audio final marker");
+                audio.failed.store(true, std::memory_order_release);
+                if (videoClient >= 0) ::shutdown(videoClient, SHUT_RDWR);
+                break;
+            }
+            audio.finalSampleIndex.store(header.sampleIndex, std::memory_order_release);
+            audio.sawFinal.store(true, std::memory_order_release);
+            break;
+        }
+        if (type == AudioMessageType::Reset && header.size == 0) {
             resetPcmBuffer(audio, header.generation);
             continue;
         }
@@ -492,24 +557,27 @@ void audioReader(int client, const Handshake& videoHandshake,
             header.size % sampleBytes != 0) {
             logLine("error", "invalid audio message");
             audio.failed.store(true, std::memory_order_release);
+            if (videoClient >= 0) ::shutdown(videoClient, SHUT_RDWR);
             break;
         }
         payload.resize(header.size);
         if (!readExact(client, payload.data(), payload.size())) {
             logLine("error", "truncated PCM payload");
             audio.failed.store(true, std::memory_order_release);
+            if (videoClient >= 0) ::shutdown(videoClient, SHUT_RDWR);
             break;
         }
         if (!writePcmChunk(audio, header.generation, header.sampleIndex,
                            payload.data(), payload.size(), sampleBytes)) {
             logLine("error", "failed to buffer PCM in RAM");
             audio.failed.store(true, std::memory_order_release);
+            if (videoClient >= 0) ::shutdown(videoClient, SHUT_RDWR);
             break;
         }
+        touch();
     }
 
     audio.done.store(true, std::memory_order_release);
-    ::close(client);
 }
 
 bool ensureParent(const std::string& path, std::string& error) {
@@ -705,17 +773,46 @@ bool startEncoder(const Options& opt, const Handshake& handshake,
     return true;
 }
 
-int waitForEncoder(EncoderProcess& encoder) {
+bool waitForPid(pid_t child, int timeoutMs, int& status) {
+    const auto deadline = SteadyClock::now() + std::chrono::milliseconds(timeoutMs);
+    for (;;) {
+        if (g_cancelRequested) return false;
+        pid_t result = ::waitpid(child, &status, WNOHANG);
+        if (result == child) return true;
+        if (result < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (SteadyClock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+/// Bounded reap. A wedged ffmpeg/ffprobe is killed instead of blocking the
+/// helper forever; the caller treats the forced kill as a failed process.
+bool reapWithTimeout(pid_t child, int timeoutMs, int& status, bool& killed) {
+    killed = false;
+    if (waitForPid(child, timeoutMs, status)) return true;
+    if (child > 0) {
+        logLine("error", "child process " + std::to_string(child) +
+                            " did not exit in time; sending SIGKILL");
+        ::kill(child, SIGKILL);
+    }
+    killed = true;
+    int ignored = 0;
+    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    }
+    (void)ignored;
+    return false;
+}
+
+int waitForEncoder(EncoderProcess& encoder, int timeoutMs) {
     if (encoder.child <= 0) return -1;
     int status = 0;
-    while (::waitpid(encoder.child, &status, 0) < 0) {
-        if (errno != EINTR) {
-            status = -1;
-            break;
-        }
-    }
+    bool killed = false;
+    const bool reaped = reapWithTimeout(encoder.child, timeoutMs, status, killed);
     encoder.child = -1;
-    if (status == -1) return -1;
+    if (!reaped || killed) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
@@ -725,7 +822,7 @@ int stopEncoder(EncoderProcess& encoder, bool discard) {
         encoder.videoWrite = -1;
     }
     if (encoder.child > 0 && discard) ::kill(encoder.child, SIGKILL);
-    return waitForEncoder(encoder);
+    return waitForEncoder(encoder, discard ? 5000 : 15000);
 }
 
 /// Muxes the finalized RAM-only video with the buffered PCM into a second
@@ -778,11 +875,11 @@ int muxAudio(const Options& opt, const Handshake& handshake,
     }
 
     int status = 0;
-    while (::waitpid(child, &status, 0) < 0) {
-        if (errno != EINTR) {
-            error = errorMessage("waitpid for mux");
-            return -1;
-        }
+    bool killed = false;
+    if (!reapWithTimeout(child, 60000, status, killed)) {
+        error = killed ? "mux process timed out and was killed"
+                       : errorMessage("waitpid for mux");
+        return -1;
     }
     if (!WIFEXITED(status)) {
         error = "mux process terminated abnormally";
@@ -905,19 +1002,61 @@ bool probeDecodedSize(const Options& opt, const std::string& path,
     ::close(pipeFd[1]);
     std::string output;
     char buffer[256];
-    ssize_t readBytes = 0;
-    while ((readBytes = ::read(pipeFd[0], buffer, sizeof(buffer))) > 0) {
+    bool probeTimedOut = false;
+    const auto probeDeadline = SteadyClock::now() + std::chrono::seconds(30);
+    for (;;) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            probeDeadline - SteadyClock::now()).count();
+        if (remaining <= 0) {
+            error = "ffprobe output timed out";
+            probeTimedOut = true;
+            break;
+        }
+        fd_set readfds;
+        FD_ZERO(&readfds);
+        FD_SET(pipeFd[0], &readfds);
+        timeval tv{};
+        tv.tv_sec = static_cast<time_t>(remaining / 1000);
+        tv.tv_usec = static_cast<suseconds_t>((remaining % 1000) * 1000);
+        const int ready = ::select(pipeFd[0] + 1, &readfds, nullptr, nullptr, &tv);
+        if (ready == 0) {
+            error = "ffprobe output timed out";
+            probeTimedOut = true;
+            break;
+        }
+        if (ready < 0) {
+            if (errno == EINTR) {
+                if (g_cancelRequested) break;
+                continue;
+            }
+            error = errorMessage("select for ffprobe output");
+            break;
+        }
+        const ssize_t readBytes = ::read(pipeFd[0], buffer, sizeof(buffer));
+        if (readBytes < 0) {
+            if (errno == EINTR) continue;
+            error = errorMessage("read ffprobe output");
+            break;
+        }
+        if (readBytes == 0) break;
         output.append(buffer, static_cast<size_t>(readBytes));
     }
     ::close(pipeFd[0]);
 
     int status = 0;
-    while (::waitpid(child, &status, 0) < 0) {
-        if (errno != EINTR) {
-            error = errorMessage("waitpid for ffprobe");
-            return false;
+    bool killed = false;
+    if (probeTimedOut) {
+        ::kill(child, SIGKILL);
+        while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
         }
+        return false;
     }
+    if (!reapWithTimeout(child, 30000, status, killed)) {
+        error = killed ? "ffprobe timed out and was killed"
+                       : errorMessage("waitpid for ffprobe");
+        return false;
+    }
+    if (!error.empty()) return false;
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         error = "ffprobe exited with code " +
                 std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
@@ -1128,30 +1267,187 @@ bool normalizeAv1Crop(const std::string& path, uint32_t requestedWidth,
     return true;
 }
 
-int run(const Options& opt) {
-    const auto runStart = SteadyClock::now();
-    std::string plannedOutput = uniquePath(opt.output);
-    if (plannedOutput != opt.output) {
-        logLine("info", "output already exists; using " + plannedOutput);
+
+enum class Outcome {
+    Completed,
+    AbortedByClient,
+    StreamError,
+    EncoderError,
+    Canceled,
+};
+
+const char* outcomeName(Outcome outcome) {
+    switch (outcome) {
+        case Outcome::Completed: return "completed";
+        case Outcome::AbortedByClient: return "aborted";
+        case Outcome::StreamError: return "stream error";
+        case Outcome::EncoderError: return "encoder error";
+        case Outcome::Canceled: return "canceled";
     }
-    // Only early failures (before the client connects) use a storage status
-    // file. Recording data itself stays in /dev/shm until finalization.
-    std::string statusPath = plannedOutput + ".status.json";
+    return "unknown";
+}
+
+struct WatchdogArgs {
+    std::atomic<int64_t>* lastActivityMs = nullptr;
+    std::atomic<bool>* stop = nullptr;
+    std::atomic<bool>* finalizing = nullptr;
+    std::atomic<bool>* expired = nullptr;
+    int seconds = 30;
+    int videoClient = -1;
+    int audioClient = -1;
+};
+
+struct Session {
+    const Options& opt;
+    std::string plannedOutput;
+    std::string statusPath;
+    int client = -1;
+    int audioClient = -1;
+    RamAttempt ram;
+    SharedAudioState audioState;
+    std::thread audioThread;
+    std::thread watchdogThread;
+    std::atomic<int64_t> lastActivityMs{0};
+    std::atomic<bool> watchdogStop{false};
+    std::atomic<bool> watchdogExpired{false};
+    std::atomic<bool> finalizing{false};
+    EncoderProcess encoder;
+    uint64_t frameCount = 0;
+    Outcome outcome = Outcome::StreamError;
+    std::string reason;
+    int ffmpegExit = -1;
+    bool audioEnabled = false;
+
+    explicit Session(const Options& o) : opt(o) {}
+    ~Session() { cleanup(); }
+
+    void touch() { lastActivityMs.store(nowMs(), std::memory_order_release); }
+
+    void note(const std::string& level, const std::string& msg) { logLine(level.c_str(), msg); }
+
+    void joinAudio() {
+        audioState.stop.store(true, std::memory_order_release);
+        if (audioClient >= 0) ::shutdown(audioClient, SHUT_RDWR);
+        if (audioThread.joinable()) audioThread.join();
+        if (audioClient >= 0) {
+            ::close(audioClient);
+            audioClient = -1;
+        }
+    }
+
+    void stopWatchdog() {
+        watchdogStop.store(true, std::memory_order_release);
+        if (watchdogThread.joinable()) watchdogThread.join();
+    }
+
+    void cleanup() {
+        stopWatchdog();
+        if (encoder.child > 0 || encoder.videoWrite >= 0) {
+            stopEncoder(encoder, true);
+        }
+        audioState.stop.store(true, std::memory_order_release);
+        audioState.aborted.store(audioState.aborted.load(std::memory_order_acquire) ||
+                                 outcome == Outcome::AbortedByClient ||
+                                 outcome == Outcome::Canceled,
+                                 std::memory_order_release);
+        if (audioClient >= 0) ::shutdown(audioClient, SHUT_RDWR);
+        if (audioThread.joinable()) audioThread.join();
+        if (audioClient >= 0) {
+            ::close(audioClient);
+            audioClient = -1;
+        }
+        closeSharedPcm(audioState);
+        clearRamAttempt(ram);
+        if (client >= 0) {
+            ::close(client);
+            client = -1;
+        }
+    }
+
+    void startWatchdog() {
+        if (opt.watchdogSeconds <= 0) return;
+        WatchdogArgs args;
+        args.lastActivityMs = &lastActivityMs;
+        args.stop = &watchdogStop;
+        args.finalizing = &finalizing;
+        args.expired = &watchdogExpired;
+        args.seconds = opt.watchdogSeconds;
+        args.videoClient = client;
+        args.audioClient = audioClient;
+        watchdogThread = std::thread([args] {
+            const int64_t limit = static_cast<int64_t>(args.seconds) * 1000;
+            while (!args.stop->load(std::memory_order_acquire)) {
+                if (!args.finalizing->load(std::memory_order_acquire)) {
+                    const int64_t last = args.lastActivityMs->load(std::memory_order_acquire);
+                    if (last != 0 && nowMs() - last > limit) {
+                        args.expired->store(true, std::memory_order_release);
+                        if (args.videoClient >= 0) ::shutdown(args.videoClient, SHUT_RDWR);
+                        if (args.audioClient >= 0) ::shutdown(args.audioClient, SHUT_RDWR);
+                        return;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+        });
+    }
+
+    int failAfterAck(const std::string& what, Outcome why, int exitCode) {
+        outcome = why;
+        reason = what;
+        ffmpegExit = exitCode;
+        if (outcome == Outcome::Canceled || outcome == Outcome::AbortedByClient) {
+            note("info", "session ended: " + std::string(outcomeName(outcome)));
+            return 0;
+        }
+        if (outcome == Outcome::EncoderError) {
+            auto diagnosticPath = uniquePath(plannedOutput);
+            std::string ignored;
+            ensureParent(diagnosticPath, ignored);
+            auto diagnosticLog = diagnosticPath + ".ffmpeg.log";
+            std::string logCopyError;
+            copyLogFile(ram.log, diagnosticLog, logCopyError);
+            if (!reason.empty()) reason += "; see " + diagnosticLog;
+            else reason = "see " + diagnosticLog;
+            writeStatus(diagnosticPath + ".status.json", false, frameCount, ffmpegExit, reason);
+            sendFinalStatus(client, false, frameCount, ffmpegExit, reason, diagnosticPath);
+            return 1;
+        }
+        // Stream/setup failures are reported over the live socket only.
+        sendFinalStatus(client, false, frameCount, ffmpegExit, reason, plannedOutput);
+        return 1;
+    }
+};
+
+int run(const Options& opt) {
+    installSignalHandlers();
+    const auto runStart = SteadyClock::now();
+    Session session(opt);
+    session.plannedOutput = uniquePath(opt.output);
+    if (session.plannedOutput != opt.output) {
+        logLine("info", "output already exists; using " + session.plannedOutput);
+    }
+    session.statusPath = session.plannedOutput + ".status.json";
 
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(plannedOutput).parent_path(), ec);
+    std::filesystem::create_directories(std::filesystem::path(session.plannedOutput).parent_path(), ec);
     if (ec) {
         logLine("error", "cannot create output directory: " + ec.message());
-        writeStatus(statusPath, false, 0, -1, "cannot create output directory");
+        writeStatus(session.statusPath, false, 0, -1, "cannot create output directory");
         return 1;
     }
 
     ::signal(SIGPIPE, SIG_IGN);
 
+    auto canceledBeforeAck = [&] {
+        if (!g_cancelRequested) return false;
+        logLine("info", "helper interrupted before recording started; no artifacts");
+        return true;
+    };
+
     int listener = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listener < 0) {
         logLine("error", errorMessage("socket"));
-        writeStatus(statusPath, false, 0, -1, "socket failed");
+        writeStatus(session.statusPath, false, 0, -1, "socket failed");
         return 1;
     }
     int reuse = 1;
@@ -1164,34 +1460,36 @@ int run(const Options& opt) {
     if (::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         logLine("error", errorMessage("bind"));
         ::close(listener);
-        writeStatus(statusPath, false, 0, -1, "bind failed");
+        writeStatus(session.statusPath, false, 0, -1, "bind failed");
         return 1;
     }
     if (::listen(listener, 1) < 0) {
         logLine("error", errorMessage("listen"));
         ::close(listener);
-        writeStatus(statusPath, false, 0, -1, "listen failed");
+        writeStatus(session.statusPath, false, 0, -1, "listen failed");
         return 1;
     }
 
     logLine("info", "listening on 127.0.0.1:" + std::to_string(opt.port));
     if (!waitForClient(listener, 20)) {
-        logLine("error", "no client connected within 20s");
         ::close(listener);
-        writeStatus(statusPath, false, 0, -1, "client timeout");
+        if (canceledBeforeAck()) return 1;
+        logLine("error", "no client connected within 20s");
+        writeStatus(session.statusPath, false, 0, -1, "client timeout");
         return 1;
     }
 
-    int client = ::accept(listener, nullptr, nullptr);
+    session.client = ::accept(listener, nullptr, nullptr);
     ::close(listener);
-    if (client < 0) {
+    if (session.client < 0) {
+        if (canceledBeforeAck()) return 1;
         logLine("error", errorMessage("accept"));
-        writeStatus(statusPath, false, 0, -1, "accept failed");
+        writeStatus(session.statusPath, false, 0, -1, "accept failed");
         return 1;
     }
 
     Handshake handshake{};
-    if (!readExact(client, &handshake, sizeof(handshake)) ||
+    if (!readExact(session.client, &handshake, sizeof(handshake)) ||
         handshake.magic != kMagic || handshake.version != kVersion ||
         handshake.token != opt.token || handshake.width == 0 || handshake.height == 0 ||
         handshake.width % 2 != 0 || handshake.height % 2 != 0 || handshake.fps == 0 ||
@@ -1207,95 +1505,73 @@ int run(const Options& opt) {
              ? handshake.audioChannels != 0
              : handshake.audioSampleRate < 8000 || handshake.audioSampleRate > 192000 ||
                    handshake.audioChannels == 0 || handshake.audioChannels > 8)) {
+        if (canceledBeforeAck()) return 1;
         logLine("error", "invalid or unsupported handshake");
-        sendAck(client, kAckRejected, {});
-        ::close(client);
-        writeStatus(statusPath, false, 0, -1, "invalid handshake");
+        sendAck(session.client, kAckRejected, {});
+        writeStatus(session.statusPath, false, 0, -1, "invalid handshake");
         return 1;
     }
 
     uint32_t pathLength = 0;
-    if (!readExact(client, &pathLength, sizeof(pathLength)) || pathLength == 0 || pathLength > 4096) {
+    if (!readExact(session.client, &pathLength, sizeof(pathLength)) || pathLength == 0 || pathLength > 4096) {
+        if (canceledBeforeAck()) return 1;
         logLine("error", "invalid output path length");
-        sendAck(client, kAckRejected, {});
-        ::close(client);
-        writeStatus(statusPath, false, 0, -1, "invalid path");
+        sendAck(session.client, kAckRejected, {});
+        writeStatus(session.statusPath, false, 0, -1, "invalid path");
         return 1;
     }
     std::string clientPath(pathLength, '\0');
-    if (!readExact(client, clientPath.data(), pathLength)) {
+    if (!readExact(session.client, clientPath.data(), pathLength)) {
+        if (canceledBeforeAck()) return 1;
         logLine("error", "failed to read output path");
-        sendAck(client, kAckRejected, {});
-        ::close(client);
-        writeStatus(statusPath, false, 0, -1, "invalid path");
+        sendAck(session.client, kAckRejected, {});
+        writeStatus(session.statusPath, false, 0, -1, "invalid path");
         return 1;
     }
     if (clientPath != opt.output) {
         logLine("warn", "client output path differs from argv; using argv path");
     }
 
-    const bool audioEnabled = handshake.audioSampleRate != 0;
-    RamAttempt ram;
-    SharedAudioState audioState;
-    std::thread audioThread;
-    int audioClient = -1;
+    session.audioEnabled = handshake.audioSampleRate != 0;
     std::string ramError;
-    if (!makeRamAttempt(ram, audioEnabled, ramError)) {
+    if (!makeRamAttempt(session.ram, session.audioEnabled, ramError)) {
+        if (canceledBeforeAck()) return 1;
         logLine("error", "RAM buffer failed: " + ramError);
-        sendAck(client, kAckRejected, {});
-        ::close(client);
-        writeStatus(statusPath, false, 0, -1, "RAM buffer failed: " + ramError);
+        sendAck(session.client, kAckRejected, {});
+        writeStatus(session.statusPath, false, 0, -1, "RAM buffer failed: " + ramError);
         return 1;
     }
-    if (audioEnabled && !openSharedPcm(ram.audio, audioState, ramError)) {
+    if (session.audioEnabled && !openSharedPcm(session.ram.audio, session.audioState, ramError)) {
+        if (canceledBeforeAck()) return 1;
         logLine("error", "RAM audio buffer failed: " + ramError);
-        sendAck(client, kAckRejected, {});
-        clearRamAttempt(ram);
-        ::close(client);
-        writeStatus(statusPath, false, 0, -1, "RAM audio buffer failed: " + ramError);
+        sendAck(session.client, kAckRejected, {});
+        writeStatus(session.statusPath, false, 0, -1, "RAM audio buffer failed: " + ramError);
         return 1;
     }
-    logLine("info", "buffering " + std::string(audioEnabled ? "video and audio" : "video") +
-                        " in RAM at " + ram.video);
+    logLine("info", "buffering " + std::string(session.audioEnabled ? "video and audio" : "video") +
+                        " in RAM at " + session.ram.video);
 
-    if (!sendAck(client, kAckAccepted, plannedOutput)) {
+    if (!sendAck(session.client, kAckAccepted, session.plannedOutput)) {
+        if (canceledBeforeAck()) return 1;
         logLine("error", "failed to send ack");
-        closeSharedPcm(audioState);
-        clearRamAttempt(ram);
-        ::close(client);
-        writeStatus(statusPath, false, 0, -1, "ack failed");
+        writeStatus(session.statusPath, false, 0, -1, "ack failed");
         return 1;
     }
+    if (opt.watchdogSeconds > 0) {
+        setReceiveTimeout(session.client, opt.watchdogSeconds + 1);
+    }
+    session.touch();
 
-    auto failAfterAck = [&](const std::string& what, uint64_t frames, int exitCode) -> int {
-        auto diagnosticPath = uniquePath(plannedOutput);
-        std::string ignored;
-        ensureParent(diagnosticPath, ignored);
-        auto diagnosticLog = diagnosticPath + ".ffmpeg.log";
-        std::string logCopyError;
-        copyLogFile(ram.log, diagnosticLog, logCopyError);
-        auto reason = what;
-        reason += "; see " + diagnosticLog;
-        writeStatus(diagnosticPath + ".status.json", false, frames, exitCode, reason);
-        sendFinalStatus(client, false, frames, exitCode, reason, diagnosticPath);
-        closeSharedPcm(audioState);
-        clearRamAttempt(ram);
-        ::close(client);
-        return 1;
-    };
-
-    if (audioEnabled) {
-        // The audio listener opens only after the video handshake so a single
-        // configured video port can imply a stable adjacent PCM port.
+    if (session.audioEnabled) {
         int audioListener = ::socket(AF_INET, SOCK_STREAM, 0);
         if (audioListener >= 0) {
-            int reuse = 1;
-            ::setsockopt(audioListener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-            sockaddr_in address{};
-            address.sin_family = AF_INET;
-            address.sin_port = htons(opt.audioPort);
-            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            if (::bind(audioListener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
+            int audioReuse = 1;
+            ::setsockopt(audioListener, SOL_SOCKET, SO_REUSEADDR, &audioReuse, sizeof(audioReuse));
+            sockaddr_in audioAddr{};
+            audioAddr.sin_family = AF_INET;
+            audioAddr.sin_port = htons(opt.audioPort);
+            audioAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (::bind(audioListener, reinterpret_cast<sockaddr*>(&audioAddr), sizeof(audioAddr)) < 0 ||
                 ::listen(audioListener, 1) < 0) {
                 logLine("error", "audio listener failed: " + std::string(std::strerror(errno)));
                 ::close(audioListener);
@@ -1304,13 +1580,10 @@ int run(const Options& opt) {
         }
         const AudioWaitResult audioWait = audioListener < 0
             ? AudioWaitResult::Error
-            : waitForAudioClient(audioListener, client, 20);
+            : waitForAudioClient(audioListener, session.client, 20);
         if (audioWait == AudioWaitResult::Canceled) {
             logLine("info", "recording aborted before PCM client connected; discarding footage");
             if (audioListener >= 0) ::close(audioListener);
-            closeSharedPcm(audioState);
-            clearRamAttempt(ram);
-            ::close(client);
             return 0;
         }
         if (audioWait != AudioWaitResult::Ready) {
@@ -1319,27 +1592,33 @@ int run(const Options& opt) {
                 : "audio listener failed";
             logLine("error", reason);
             if (audioListener >= 0) ::close(audioListener);
-            return failAfterAck(reason, 0, -1);
+            return session.failAfterAck(reason, Outcome::StreamError, -1);
         }
-        audioClient = ::accept(audioListener, nullptr, nullptr);
+        session.audioClient = ::accept(audioListener, nullptr, nullptr);
         ::close(audioListener);
-        if (audioClient < 0) {
+        if (session.audioClient < 0) {
             logLine("error", errorMessage("accept audio client"));
-            return failAfterAck("audio accept failed", 0, -1);
+            return session.failAfterAck("audio accept failed", Outcome::StreamError, -1);
         }
-        const std::string audioAckPath = plannedOutput;
-        audioThread = std::thread([client = audioClient, &handshake, audioAckPath, &audioState] {
-            audioReader(client, handshake, audioAckPath, audioState);
+        if (opt.watchdogSeconds > 0) {
+            setReceiveTimeout(session.audioClient, opt.watchdogSeconds + 1);
+        }
+        session.touch();
+        const std::string audioAckPath = session.plannedOutput;
+        session.audioThread = std::thread([&session, handshake, audioAckPath] {
+            audioReader(session.audioClient, session.client, handshake, audioAckPath,
+                        session.audioState, session.lastActivityMs);
         });
         logLine("info", "accepted PCM client on 127.0.0.1:" + std::to_string(opt.audioPort));
     }
 
+    session.startWatchdog();
+
     const uint32_t videoType = static_cast<uint32_t>(MessageType::Video);
-    const std::string audioInfo = audioEnabled
+    const std::string audioInfo = session.audioEnabled
         ? std::to_string(handshake.audioSampleRate) + " Hz/" +
               std::to_string(handshake.audioChannels) + " ch f32le -> 32-bit FLAC"
         : "disabled";
-
     const std::string tiles = usesTiles(handshake)
         ? std::to_string(handshake.tileColumns) + "x" + std::to_string(handshake.tileRows)
         : "auto";
@@ -1351,164 +1630,277 @@ int run(const Options& opt) {
                         ", gop " + std::to_string(handshake.gop) +
                         ", tiles " + tiles + ", audio " + audioInfo + ")");
 
-    EncoderProcess encoder;
-    if (!startEncoder(opt, handshake, ram.video, ram.log, encoder)) {
-        return failAfterAck("could not start ffmpeg", 0, -1);
+    if (!startEncoder(opt, handshake, session.ram.video, session.ram.log, session.encoder)) {
+        return session.failAfterAck("could not start ffmpeg", Outcome::EncoderError, -1);
     }
 
     const size_t expected = static_cast<size_t>(handshake.width) * handshake.height * 4u;
     std::vector<uint8_t> frame(expected);
-    uint64_t frameCount = 0;
-    bool failed = false;
+    bool sawFinal = false;
+    FinishRequest finish{};
     double firstFrameMs = -1.0;
     const auto receiveStart = SteadyClock::now();
 
+    auto failStream = [&](const std::string& msg) {
+        session.outcome = Outcome::StreamError;
+        session.reason = msg;
+    };
+    auto failEncoder = [&](const std::string& msg) {
+        session.outcome = Outcome::EncoderError;
+        session.reason = msg;
+    };
+
     for (;;) {
+        if (g_cancelRequested) {
+            session.outcome = Outcome::Canceled;
+            session.reason = "helper interrupted";
+            break;
+        }
+        if (session.watchdogExpired.load(std::memory_order_acquire)) {
+            failStream("watchdog timeout: client stopped sending data");
+            break;
+        }
         FrameHeader header{};
-        if (!readExact(client, &header, sizeof(header))) break;
+        if (!readExact(session.client, &header, sizeof(header))) {
+            if (g_cancelRequested) session.outcome = Outcome::Canceled;
+            else if (session.watchdogExpired.load(std::memory_order_acquire))
+                failStream("watchdog timeout: client stopped sending data");
+            else if (session.audioState.aborted.load(std::memory_order_acquire))
+                session.outcome = Outcome::AbortedByClient;
+            else failStream("video stream closed before an explicit FINAL");
+            break;
+        }
+        session.touch();
 
         const bool zeroControl = header.size == 0 && header.type == videoType;
         if (header.type == videoType && header.index == kResetFrameIndex &&
             header.size == sizeof(uint32_t)) {
-            // A death/respawn discards both streams but keeps the sessions alive.
             uint32_t generation = 0;
-            if (!readExact(client, &generation, sizeof(generation))) {
-                logLine("error", "truncated discard generation");
-                failed = true;
+            if (!readExact(session.client, &generation, sizeof(generation))) {
+                failStream("truncated discard generation");
                 break;
             }
-            logLine("info", "discarding attempt after " + std::to_string(frameCount) + " frames");
-            audioState.paused.store(true, std::memory_order_release);
-            stopEncoder(encoder, true);
-            closeSharedPcm(audioState);
-            clearRamAttempt(ram);
+            logLine("info", "discarding attempt after " + std::to_string(session.frameCount) + " frames");
+            session.audioState.paused.store(true, std::memory_order_release);
+            stopEncoder(session.encoder, true);
+            closeSharedPcm(session.audioState);
+            clearRamAttempt(session.ram);
+
+            if (opt.testFailRestart) {
+                logLine("error", "test-fail-restart: simulating restart failure");
+                sendAck(session.client, kAckRejected, {});
+                session.outcome = Outcome::EncoderError;
+                session.reason = "simulated restart failure";
+                break;
+            }
 
             std::string restartError;
-            if (!makeRamAttempt(ram, audioEnabled, restartError)) {
+            if (!makeRamAttempt(session.ram, session.audioEnabled, restartError)) {
                 logLine("error", "failed to allocate RAM buffer after discard: " + restartError);
-                sendAck(client, kAckRejected, {});
-                ::close(client);
-                return 1;
+                sendAck(session.client, kAckRejected, {});
+                session.outcome = Outcome::EncoderError;
+                session.reason = "failed to allocate RAM buffer after discard: " + restartError;
+                break;
             }
-            if (audioEnabled && !openSharedPcm(ram.audio, audioState, restartError)) {
+            if (session.audioEnabled && !openSharedPcm(session.ram.audio, session.audioState, restartError)) {
                 logLine("error", "failed to reset RAM audio buffer: " + restartError);
-                sendAck(client, kAckRejected, {});
-                clearRamAttempt(ram);
-                ::close(client);
-                return 1;
+                sendAck(session.client, kAckRejected, {});
+                session.outcome = Outcome::EncoderError;
+                session.reason = "failed to reset RAM audio buffer: " + restartError;
+                break;
             }
-            if (audioEnabled) {
-                resetPcmBuffer(audioState, generation);
-                audioState.paused.store(false, std::memory_order_release);
+            if (session.audioEnabled) {
+                resetPcmBuffer(session.audioState, generation);
+                session.audioState.paused.store(false, std::memory_order_release);
             }
 
-            plannedOutput = uniquePath(opt.output);
-            if (plannedOutput != opt.output) {
-                logLine("info", "next output will be " + plannedOutput);
+            session.plannedOutput = uniquePath(opt.output);
+            if (session.plannedOutput != opt.output) {
+                logLine("info", "next output will be " + session.plannedOutput);
             }
-            frameCount = 0;
-            failed = false;
+            session.frameCount = 0;
+            session.outcome = Outcome::StreamError;
+            session.reason.clear();
 
-            if (!startEncoder(opt, handshake, ram.video, ram.log, encoder)) {
+            if (!startEncoder(opt, handshake, session.ram.video, session.ram.log, session.encoder)) {
                 logLine("error", "failed to restart ffmpeg after discard");
-                sendAck(client, kAckRejected, {});
-                closeSharedPcm(audioState);
-                clearRamAttempt(ram);
-                ::close(client);
-                return 1;
+                sendAck(session.client, kAckRejected, {});
+                session.outcome = Outcome::EncoderError;
+                session.reason = "failed to restart ffmpeg after discard";
+                break;
             }
-            if (!sendAck(client, kAckAccepted, plannedOutput)) {
+            if (!sendAck(session.client, kAckAccepted, session.plannedOutput)) {
                 logLine("error", "failed to send discard ack");
-                stopEncoder(encoder, true);
-                closeSharedPcm(audioState);
-                clearRamAttempt(ram);
-                ::close(client);
-                return 1;
+                stopEncoder(session.encoder, true);
+                session.outcome = Outcome::StreamError;
+                session.reason = "failed to send discard ack";
+                break;
             }
+            session.touch();
             continue;
         }
 
         if (zeroControl && header.index == kAbortFrameIndex) {
-            // Leaving a level discards the whole session: kill ffmpeg, drop
-            // the RAM buffers and exit without publishing a file or status.
             logLine("info", "recording aborted; discarding buffered footage");
-            audioState.aborted.store(true, std::memory_order_release);
-            audioState.stop.store(true, std::memory_order_release);
-            if (audioClient >= 0) ::shutdown(audioClient, SHUT_RDWR);
-            stopEncoder(encoder, true);
-            closeSharedPcm(audioState);
-            if (audioThread.joinable()) audioThread.join();
-            clearRamAttempt(ram);
-            ::close(client);
-            return 0;
+            session.outcome = Outcome::AbortedByClient;
+            session.audioState.aborted.store(true, std::memory_order_release);
+            session.audioState.stop.store(true, std::memory_order_release);
+            if (session.audioClient >= 0) ::shutdown(session.audioClient, SHUT_RDWR);
+            break;
         }
 
-        if (zeroControl && header.index == kFinalFrameIndex) break; // explicit stop
+        if (header.type == videoType && header.index == kFinalFrameIndex &&
+            header.size == sizeof(FinishRequest)) {
+            if (!readExact(session.client, &finish, sizeof(finish))) {
+                failStream("truncated FINAL request");
+                break;
+            }
+            sawFinal = true;
+            session.outcome = Outcome::Completed;
+            session.touch();
+            break;
+        }
+        if (zeroControl && header.index == kFinalFrameIndex) {
+            failStream("FINAL missing v9 frame/sample counts");
+            break;
+        }
         if (header.size == 0 || header.type != videoType) {
-            logLine("error", "unexpected control message on the video stream");
-            failed = true;
+            failStream("unexpected control message on the video stream");
             break;
         }
 
-        if (header.size != expected ||
-            header.index != frameCount) {
-            logLine("error", "unexpected video frame message (size " +
-                                 std::to_string(header.size) + ", index " +
-                                 std::to_string(header.index) + ")");
-            failed = true;
+        if (header.size != expected || header.index != session.frameCount) {
+            failStream("unexpected video frame message (size " +
+                       std::to_string(header.size) + ", index " +
+                       std::to_string(header.index) + ", expected " +
+                       std::to_string(session.frameCount) + ")");
             break;
         }
-        if (!readExact(client, frame.data(), expected)) {
-            logLine("error", "truncated frame payload");
-            failed = true;
+        if (!readExact(session.client, frame.data(), expected)) {
+            failStream("truncated frame payload");
             break;
         }
         if (handshake.flags & FrameFlags::FlipVertical) {
             flipVertical(frame.data(), handshake.width, handshake.height);
         }
-        if (!writeAll(encoder.videoWrite, frame.data(), frame.size())) {
-            logLine("error", "ffmpeg closed its video input early");
-            failed = true;
+        if (!writeAll(session.encoder.videoWrite, frame.data(), frame.size())) {
+            failEncoder("ffmpeg closed its video input early");
             break;
         }
-        if (frameCount == 0) firstFrameMs = elapsedMs(runStart);
-        ++frameCount;
+        if (session.frameCount == 0) firstFrameMs = elapsedMs(runStart);
+        ++session.frameCount;
+        session.touch();
     }
 
     const auto receiveEnd = SteadyClock::now();
-    int exitCode = stopEncoder(encoder, false);
-    const auto encoderDone = SteadyClock::now();
-    // The final audio marker is sent on its own socket; wait for the PCM tail
-    // before closing the file so ffmpeg sees every captured sample.
-    if (audioThread.joinable()) audioThread.join();
-    const auto audioDone = SteadyClock::now();
-    closeSharedPcm(audioState);
-    {
-        std::lock_guard<std::mutex> lock(audioState.mutex);
-        logLine("info", "PCM buffered: " + std::to_string(audioState.writtenSamples) +
-                            " samples, stale " + std::to_string(audioState.staleSamples) +
-                            ", gap " + std::to_string(audioState.gapSamples));
+    session.finalizing.store(true, std::memory_order_release);
+    const bool graceful = session.outcome == Outcome::Completed;
+    if (!graceful) {
+        // Every failure path discards: never give ffmpeg a chance to finalize
+        // and never wait forever for an audio stream that already failed.
+        session.audioState.stop.store(true, std::memory_order_release);
+        if (session.audioClient >= 0) ::shutdown(session.audioClient, SHUT_RDWR);
     }
-    // An audio-side abort can arrive even if the video socket closed before
-    // its own abort marker; that must discard the take, not publish a partial.
-    const bool audioAborted = audioState.aborted.load(std::memory_order_acquire);
-    bool ok = !failed && !audioAborted &&
-              !audioState.failed.load(std::memory_order_acquire) && exitCode == 0;
+    session.ffmpegExit = stopEncoder(session.encoder, !graceful);
+    const auto encoderDone = SteadyClock::now();
 
-    // AMD VAAPI can advertise 1920x1080 in the MP4 while the AV1 bitstream
-    // decodes as 1920x1082. Probe one frame and add the missing crop metadata
-    // before audio muxing so clap-aware players crop the padded rows away.
+    if (session.audioThread.joinable()) session.audioThread.join();
+    if (session.audioClient >= 0) {
+        ::close(session.audioClient);
+        session.audioClient = -1;
+    }
+    const auto audioDone = SteadyClock::now();
+    closeSharedPcm(session.audioState);
+    {
+        std::lock_guard<std::mutex> lock(session.audioState.mutex);
+        logLine("info", "PCM buffered: " + std::to_string(session.audioState.writtenSamples) +
+                            " samples, stale " + std::to_string(session.audioState.staleSamples) +
+                            ", gap " + std::to_string(session.audioState.gapSamples));
+    }
+
+    const bool audioAborted = session.audioState.aborted.load(std::memory_order_acquire);
+    if (audioAborted && session.outcome != Outcome::Canceled) {
+        session.outcome = Outcome::AbortedByClient;
+    }
+
+    if (session.outcome != Outcome::AbortedByClient && session.outcome != Outcome::Canceled) {
+        if (session.watchdogExpired.load(std::memory_order_acquire)) {
+            session.outcome = Outcome::StreamError;
+            if (session.reason.empty()) session.reason = "watchdog timeout: client stopped sending data";
+        }
+        if (g_cancelRequested) {
+            session.outcome = Outcome::Canceled;
+            session.reason = "helper interrupted";
+        }
+        if (session.audioState.failed.load(std::memory_order_acquire)) {
+            session.outcome = Outcome::StreamError;
+            if (session.reason.empty()) session.reason = "audio stream transfer failed";
+        }
+        if (session.ffmpegExit != 0) {
+            if (session.outcome == Outcome::StreamError && session.reason.empty()) {
+                session.outcome = Outcome::EncoderError;
+            } else if (session.outcome != Outcome::StreamError) {
+                session.outcome = Outcome::EncoderError;
+            }
+            if (session.reason.empty()) {
+                session.reason = "ffmpeg exited with code " + std::to_string(session.ffmpegExit);
+            } else {
+                session.reason += "; ffmpeg exited with code " + std::to_string(session.ffmpegExit);
+            }
+        }
+        if (session.outcome != Outcome::StreamError && session.outcome != Outcome::EncoderError) {
+            if (!sawFinal) {
+                session.outcome = Outcome::StreamError;
+                if (session.reason.empty()) session.reason = "video stream closed before an explicit FINAL";
+            } else if (finish.frames != session.frameCount) {
+                session.outcome = Outcome::StreamError;
+                session.reason = "FINAL frame count mismatch: expected " +
+                                 std::to_string(finish.frames) + " got " +
+                                 std::to_string(session.frameCount);
+            } else if (session.audioEnabled) {
+                bool sawAudioFinal = session.audioState.sawFinal.load(std::memory_order_acquire);
+                uint64_t audioFinalSamples = session.audioState.finalSampleIndex.load(std::memory_order_acquire);
+                const uint64_t receivedSamples =
+                    session.audioState.expectedSample.load(std::memory_order_acquire);
+                if (!sawAudioFinal) {
+                    session.outcome = Outcome::StreamError;
+                    session.reason = "audio stream missing FINAL marker";
+                } else if (audioFinalSamples != finish.audioSamples) {
+                    session.outcome = Outcome::StreamError;
+                    session.reason = "FINAL audio sample mismatch: video FINAL expected " +
+                                     std::to_string(finish.audioSamples) +
+                                     " audio FINAL reported " + std::to_string(audioFinalSamples);
+                } else if (receivedSamples != finish.audioSamples) {
+                    session.outcome = Outcome::StreamError;
+                    session.reason = "FINAL audio sample mismatch: expected " +
+                                     std::to_string(finish.audioSamples) + " received " +
+                                     std::to_string(receivedSamples);
+                }
+            } else if (finish.audioSamples != 0) {
+                session.outcome = Outcome::StreamError;
+                session.reason = "FINAL audio sample mismatch: audio disabled but FINAL expected " +
+                                 std::to_string(finish.audioSamples);
+            }
+        }
+    }
+
+    bool ok = session.outcome != Outcome::AbortedByClient &&
+              session.outcome != Outcome::Canceled &&
+              session.outcome != Outcome::StreamError &&
+              session.outcome != Outcome::EncoderError &&
+              sawFinal && session.ffmpegExit == 0;
+
     const auto cropStart = SteadyClock::now();
     if (ok) {
         uint32_t decodedWidth = 0;
         uint32_t decodedHeight = 0;
         std::string probeError;
-        if (!probeDecodedSize(opt, ram.video, decodedWidth, decodedHeight, probeError)) {
+        if (!probeDecodedSize(opt, session.ram.video, decodedWidth, decodedHeight, probeError)) {
             logLine("warn", "could not probe decoded AV1 size: " + probeError);
         } else {
             bool cropped = false;
             std::string cropError;
-            if (!normalizeAv1Crop(ram.video, handshake.width, handshake.height,
+            if (!normalizeAv1Crop(session.ram.video, handshake.width, handshake.height,
                                   decodedWidth, decodedHeight, cropped, cropError)) {
                 logLine("warn", "could not normalize AV1 crop: " + cropError);
             } else if (cropped) {
@@ -1522,33 +1914,19 @@ int run(const Options& opt) {
     }
     const auto cropEnd = SteadyClock::now();
 
-    std::string reason;
-    if (failed) reason = "video stream transfer failed";
-    if (audioState.failed.load(std::memory_order_acquire)) {
-        if (!reason.empty()) reason += "; ";
-        reason += "audio stream transfer failed";
-    }
-    if (exitCode != 0) {
-        if (!reason.empty()) reason += "; ";
-        reason += "ffmpeg exited with code " + std::to_string(exitCode);
-    }
-
-    // Audio is muxed only after video encoding succeeds. This keeps the fast
-    // video path single-pipe while still storing every byte in /dev/shm.
     const auto muxStart = SteadyClock::now();
-    if (ok && audioEnabled) {
+    if (ok && session.audioEnabled) {
         std::string muxError;
-        int muxExit = muxAudio(opt, handshake, ram.video, ram.audio,
-                               ram.mixed, ram.log, muxError);
+        int muxExit = muxAudio(opt, handshake, session.ram.video, session.ram.audio,
+                               session.ram.mixed, session.ram.log, muxError);
         if (muxExit != 0) {
             ok = false;
-            if (!muxError.empty()) {
-                reason = reason.empty() ? muxError : reason + "; " + muxError;
-            }
-            reason += reason.empty() ? "" : "; ";
-            reason += "audio mux exited with code " + std::to_string(muxExit);
+            session.outcome = Outcome::EncoderError;
+            session.reason = muxError.empty()
+                ? "audio mux exited with code " + std::to_string(muxExit)
+                : muxError + "; audio mux exited with code " + std::to_string(muxExit);
         } else {
-            logLine("info", "muxed PCM into RAM file " + ram.mixed);
+            logLine("info", "muxed PCM into RAM file " + session.ram.mixed);
         }
     }
     const auto muxEnd = SteadyClock::now();
@@ -1556,30 +1934,39 @@ int run(const Options& opt) {
     std::string finalPath;
     const auto publishStart = SteadyClock::now();
     if (ok) {
-        const std::string& source = audioEnabled ? ram.mixed : ram.video;
+        const std::string& source = session.audioEnabled ? session.ram.mixed : session.ram.video;
         std::string publishError;
-        if (!publishVideo(source, plannedOutput, finalPath, publishError)) {
+        if (!publishVideo(source, session.plannedOutput, finalPath, publishError)) {
             ok = false;
-            reason = reason.empty() ? publishError : reason + "; " + publishError;
-            finalPath = uniquePath(plannedOutput);
+            session.outcome = Outcome::EncoderError;
+            session.reason = publishError;
+            finalPath = uniquePath(session.plannedOutput);
         }
     } else {
-        finalPath = uniquePath(plannedOutput);
+        finalPath = uniquePath(session.plannedOutput);
     }
     const auto publishEnd = SteadyClock::now();
 
-    std::string ignored;
-    ensureParent(finalPath, ignored);
-    auto finalLogPath = finalPath + ".ffmpeg.log";
+    // Diagnostics are written only for encoder/publish failures. Stream
+    // failures (EOF, watchdog, count mismatch) and explicit aborts leave no
+    // MP4, status, or log artifacts.
+    const bool diagnosticsAllowed = ok || session.outcome == Outcome::EncoderError;
+    std::string finalLogPath;
     std::string logCopyError;
     const auto logCopyStart = SteadyClock::now();
-    copyLogFile(ram.log, finalLogPath, logCopyError);
-    const auto logCopyEnd = SteadyClock::now();
-    if (!reason.empty()) {
-        reason += "; see " + finalLogPath;
-    } else if (!logCopyError.empty()) {
-        reason = logCopyError;
+    if (diagnosticsAllowed) {
+        std::string ignored;
+        ensureParent(finalPath, ignored);
+        finalLogPath = finalPath + ".ffmpeg.log";
+        if (!copyLogFile(session.ram.log, finalLogPath, logCopyError) && session.reason.empty()) {
+            session.reason = logCopyError;
+        } else if (!session.reason.empty()) {
+            session.reason += "; see " + finalLogPath;
+        } else if (session.outcome == Outcome::EncoderError) {
+            session.reason = "see " + finalLogPath;
+        }
     }
+    const auto logCopyEnd = SteadyClock::now();
 
     if (opt.debugTiming) {
         logLine("info",
@@ -1598,13 +1985,35 @@ int run(const Options& opt) {
     }
 
     logLine(ok ? "info" : "error",
-            "finished frames=" + std::to_string(frameCount) + " ffmpeg_exit=" + std::to_string(exitCode) +
+            "finished frames=" + std::to_string(session.frameCount) +
+            " ffmpeg_exit=" + std::to_string(session.ffmpegExit) +
+            " outcome=" + outcomeName(session.outcome) +
+            (session.reason.empty() ? std::string() : " reason=" + session.reason) +
             " stored=" + (ok ? finalPath : "none"));
-    writeStatus(finalPath + ".status.json", ok, frameCount, exitCode, reason);
-    sendFinalStatus(client, ok, frameCount, exitCode, reason, finalPath);
-    clearRamAttempt(ram);
-    ::close(client);
-    return ok ? 0 : 1;
+
+    if (ok) {
+        writeStatus(finalPath + ".status.json", true, session.frameCount, session.ffmpegExit, session.reason);
+        sendFinalStatus(session.client, true, session.frameCount, session.ffmpegExit, session.reason, finalPath);
+        return 0;
+    }
+
+    if (session.outcome == Outcome::AbortedByClient || session.outcome == Outcome::Canceled) {
+        // Explicit abort/cancel: no artifacts.
+        return 0;
+    }
+
+    if (session.outcome == Outcome::EncoderError) {
+        writeStatus(finalPath + ".status.json", false, session.frameCount,
+                    session.ffmpegExit, session.reason);
+        sendFinalStatus(session.client, false, session.frameCount, session.ffmpegExit,
+                        session.reason, finalPath);
+        return 1;
+    }
+
+    // Stream failure: report over the live socket only, never via artifacts.
+    sendFinalStatus(session.client, false, session.frameCount, session.ffmpegExit,
+                    session.reason, session.plannedOutput);
+    return 1;
 }
 
 } // namespace

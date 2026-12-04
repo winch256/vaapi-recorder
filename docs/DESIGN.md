@@ -23,8 +23,8 @@ Record Geometry Dash 2.2091 inside a Bottles/Wine prefix with a standalone Geode
 
 ## Protocol
 
-See `PROTOCOL.md` for the v8 wire layout, connection/session flow, validation rules,
-and the planned v9 commit changes. `scripts/helper-selftest.py` is the protocol
+See `PROTOCOL.md` for the v9 wire layout, connection/session flow, commit rule,
+and validation rules. `scripts/helper-selftest.py` is the protocol
 regression harness.
 
 ## Current risks / follow-ups

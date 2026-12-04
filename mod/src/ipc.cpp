@@ -241,16 +241,22 @@ bool IpcClient::abort(std::string& error) {
     return true;
 }
 
-bool IpcClient::finish(FinalStatus& status, std::string& error) {
+bool IpcClient::finish(uint32_t frames, uint64_t audioSamples,
+                       FinalStatus& status, std::string& error) {
     if (m_socket == INVALID_SOCKET) {
         error = "IPC socket is closed";
         return false;
     }
 
+    FinishRequest request;
+    request.frames = frames;
+    request.audioSamples = audioSamples;
     FrameHeader stop{};
+    stop.size = sizeof(request);
     stop.index = kFinalFrameIndex;
     stop.type = static_cast<uint32_t>(MessageType::Video);
-    if (!sendAll(m_socket, reinterpret_cast<uint8_t const*>(&stop), sizeof(stop))) {
+    if (!sendAll(m_socket, reinterpret_cast<uint8_t const*>(&stop), sizeof(stop)) ||
+        !sendAll(m_socket, reinterpret_cast<uint8_t const*>(&request), sizeof(request))) {
         error = "failed to signal end of recording";
         close();
         return false;
@@ -354,7 +360,7 @@ bool AudioIpcClient::sendPcm(uint8_t const* data, size_t size, uint32_t generati
 }
 
 bool AudioIpcClient::sendControl(protocol::AudioMessageType type, uint32_t generation,
-                                 std::string& error) {
+                                 uint64_t sampleIndex, std::string& error) {
     if (m_socket == INVALID_SOCKET) {
         error = "audio IPC socket is closed";
         return false;
@@ -363,6 +369,7 @@ bool AudioIpcClient::sendControl(protocol::AudioMessageType type, uint32_t gener
     AudioHeader header;
     header.type = static_cast<uint32_t>(type);
     header.generation = generation;
+    header.sampleIndex = sampleIndex;
     if (!sendAll(m_socket, reinterpret_cast<uint8_t const*>(&header), sizeof(header))) {
         error = "failed to send audio control";
         close();
@@ -372,19 +379,19 @@ bool AudioIpcClient::sendControl(protocol::AudioMessageType type, uint32_t gener
 }
 
 bool AudioIpcClient::reset(uint32_t generation, std::string& error) {
-    if (!sendControl(AudioMessageType::Reset, generation, error)) return false;
+    if (!sendControl(AudioMessageType::Reset, generation, 0, error)) return false;
     geode::log::debug("Audio attempt reset to generation {}", generation);
     return true;
 }
 
-bool AudioIpcClient::finish(std::string& error) {
-    if (!sendControl(AudioMessageType::Final, 0, error)) return false;
+bool AudioIpcClient::finish(uint32_t generation, uint64_t sampleIndex, std::string& error) {
+    if (!sendControl(AudioMessageType::Final, generation, sampleIndex, error)) return false;
     close();
     return true;
 }
 
-bool AudioIpcClient::abort(std::string& error) {
-    if (!sendControl(AudioMessageType::Abort, 0, error)) return false;
+bool AudioIpcClient::abort(uint32_t generation, std::string& error) {
+    if (!sendControl(AudioMessageType::Abort, generation, 0, error)) return false;
     close();
     return true;
 }

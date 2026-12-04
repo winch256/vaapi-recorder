@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Protocol v8 self-test: synthetic RGBA video and float PCM on separate sockets."""
+"""Protocol v9 self-test: synthetic RGBA video and float PCM on separate sockets."""
 
 import argparse
 import array
@@ -11,7 +11,7 @@ import sys
 import time
 
 MAGIC = 0x57415231
-VERSION = 8
+VERSION = 9
 CODEC_AV1 = 2
 FINAL_FRAME_INDEX = 0xFFFFFFFF
 RESET_FRAME_INDEX = 0xFFFFFFFE
@@ -28,6 +28,7 @@ AUDIO_ABORT = 3
 HANDSHAKE_FMT = "<IIQ" + "I" * 14
 AUDIO_HANDSHAKE_FMT = "<IIQII"  # magic, version, token, rate, channels
 FRAME_FMT = "<III"
+FINISH_REQUEST_FMT = "<IQ"  # frames, audio samples
 AUDIO_HEADER_FMT = "<IIIQ"  # size, type, generation, sample index
 ACK_FMT = "<B3sI1024s"
 FINAL_FMT = "<IB3sIiI256sI1024s"
@@ -73,6 +74,11 @@ def send_audio(sock: socket.socket, kind: int, generation: int,
     sock.sendall(
         struct.pack(AUDIO_HEADER_FMT, len(payload), kind, generation, sample_index) + payload
     )
+
+
+def send_finish(sock: socket.socket, frames: int, audio_samples: int) -> None:
+    payload = struct.pack(FINISH_REQUEST_FMT, frames, audio_samples)
+    sock.sendall(struct.pack(FRAME_FMT, len(payload), FINAL_FRAME_INDEX, VIDEO) + payload)
 
 
 def sine_pcm(rate: int, channels: int, start_sample: int, frames: int) -> bytes:
@@ -130,12 +136,31 @@ def main() -> None:
         "--abort", action="store_true",
         help="abort the session instead of finalizing; no video should be written",
     )
+    parser.add_argument(
+        "--drop-without-final", action="store_true",
+        help="close sockets without sending FINAL/abort; helper must not publish",
+    )
+    parser.add_argument(
+        "--kill-after", type=int, default=None,
+        help="close sockets after this many frames without FINAL/abort",
+    )
+    parser.add_argument(
+        "--hung-client", type=float, default=None,
+        help="after first frame, stop sending and keep sockets open for N seconds",
+    )
+    parser.add_argument(
+        "--final-count-mismatch", choices=["frames", "audio"], default=None,
+        help="send an explicit FINAL with a deliberately wrong count",
+    )
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
 
     audio_port = args.audio_port if args.audio_port is not None else args.port + 1
     if args.audio_lead and args.reset_after:
         raise SystemExit("--audio-lead cannot be combined with --reset-after")
+    bad_modes = sum(bool(x) for x in [args.abort, args.drop_without_final, args.kill_after is not None, args.hung_client is not None, args.final_count_mismatch is not None])
+    if bad_modes > 1:
+        raise SystemExit("failure-injection modes are mutually exclusive")
 
     audio_enabled = not args.no_audio
     audio_rate = args.audio_rate if audio_enabled else 0
@@ -235,6 +260,15 @@ def main() -> None:
             send_failed = True
             break
 
+        index += 1
+
+        if args.kill_after is not None and index >= args.kill_after:
+            print(f"kill-after reached {args.kill_after}; closing without FINAL")
+            sock.close()
+            if audio_sock is not None:
+                audio_sock.close()
+            return
+
         if n + 1 in args.reset_after:
             try:
                 generation += 1
@@ -251,8 +285,28 @@ def main() -> None:
                 print(f"discard request failed: {exc}")
                 send_failed = True
                 break
-        else:
-            index += 1
+
+    if args.drop_without_final:
+        print(f"drop-without-final requested after {index} frames; no publish expected")
+        sock.close()
+        if audio_sock is not None:
+            audio_sock.close()
+        return
+
+    if args.kill_after is not None and index >= args.kill_after:
+        print(f"kill-after reached {args.kill_after}; closing without FINAL")
+        sock.close()
+        if audio_sock is not None:
+            audio_sock.close()
+        return
+
+    if args.hung_client is not None:
+        print(f"hung-client: sleeping {args.hung_client}s without FINAL")
+        time.sleep(args.hung_client)
+        sock.close()
+        if audio_sock is not None:
+            audio_sock.close()
+        return
 
     if args.abort:
         try:
@@ -268,11 +322,21 @@ def main() -> None:
             audio_sock.close()
         return
 
+    if args.final_count_mismatch == "frames":
+        final_frames = index + 1
+        final_audio = audio_samples
+    elif args.final_count_mismatch == "audio":
+        final_frames = index
+        final_audio = audio_samples + (audio_channels if audio_enabled else 1)
+    else:
+        final_frames = index
+        final_audio = audio_samples
+
     try:
         if not send_failed:
-            send_video(sock, FINAL_FRAME_INDEX, b"")
+            send_finish(sock, final_frames, final_audio)
         if audio_enabled and audio_sock is not None:
-            send_audio(audio_sock, AUDIO_FINAL, generation, audio_samples)
+            send_audio(audio_sock, AUDIO_FINAL, generation, final_audio)
     except OSError as exc:
         print(f"final marker send failed: {exc}")
 

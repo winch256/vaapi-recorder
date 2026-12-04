@@ -8,8 +8,8 @@
 #   ./scripts/run-helper-tests.sh
 #   USE_FLATPAK=1 ./scripts/run-helper-tests.sh
 #
-# Phase 1 extends this file with the new failure cases (drop-without-final,
-# kill-after, hung-client, final-count-mismatch, reset-path fault injection).
+# Phase 1 cases: drop-without-final, kill-after, hung-client,
+# final-count-mismatch, and reset-path fault injection.
 #
 # Requirements: an AMD VAAPI device, ffmpeg + av1_vaapi, /dev/shm, and
 # helper/bin/vaapi-recorder-helper (run ./container/build-helper.sh first).
@@ -62,6 +62,7 @@ PY
 
 launch_helper() {
     local out=$1 width=$2 height=$3 quality=$4 async=$5 bdepth=$6 gop=$7 tiles=$8
+    shift 8
     read -r PORT AUDIO_PORT <<<"$(pick_ports)"
     HELPER_LOG="$LOGDIR/$(basename "$out").helper.log"
     "${HELPER_CMD[@]}" \
@@ -70,7 +71,7 @@ launch_helper() {
         --global-quality "$quality" --async-depth "$async" \
         --b-depth "$bdepth" --gop "$gop" --tiles "$tiles" --tile-groups 1 \
         --output "$out" --ffmpeg /usr/bin/ffmpeg \
-        --device /dev/dri/renderD128 --debug-timing \
+        --device /dev/dri/renderD128 --debug-timing "$@" \
         >"$HELPER_LOG" 2>&1 &
     HELPER_PID=$!
 }
@@ -87,9 +88,23 @@ run_client() {
         --output "$out" "$@"
 }
 
+wait_helper() {
+    local timeout=${1:-60}
+    local deadline=$((SECONDS + timeout))
+    while kill -0 "$HELPER_PID" 2>/dev/null; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            kill -KILL "$HELPER_PID" 2>/dev/null || true
+            wait "$HELPER_PID" 2>/dev/null || true
+            return 124
+        fi
+        sleep 0.05
+    done
+    wait "$HELPER_PID"
+}
+
 check_success() {
     local name=$1 out=$2 frames=$3
-    wait "$HELPER_PID"
+    wait_helper 120
     local code=$?
     if [ "$code" -eq 0 ] \
         && [ -f "$out" ] \
@@ -105,7 +120,7 @@ check_success() {
 
 check_abort() {
     local name=$1 out=$2
-    wait "$HELPER_PID"
+    wait_helper 60
     local code=$?
     if [ "$code" -eq 0 ] \
         && [ ! -e "$out" ] \
@@ -115,6 +130,21 @@ check_abort() {
         pass "$name"
     else
         fail "$name" "helper exit $code; artifacts: $(ls "$out"* 2>/dev/null | tr '\n' ' ')"
+    fi
+}
+
+check_no_artifacts() {
+    local name=$1 out=$2 expected=$3 pattern=${4:-}
+    wait_helper 60
+    local code=$?
+    local artifacts
+    artifacts="$(ls "$out"* 2>/dev/null | tr '\n' ' ' || true)"
+    if [ "$code" -eq "$expected" ] \
+        && [ -z "$artifacts" ] \
+        && { [ -z "$pattern" ] || grep -q "$pattern" "$HELPER_LOG" 2>/dev/null; }; then
+        pass "$name"
+    else
+        fail "$name" "helper exit $code (expected $expected); artifacts: $artifacts; see $HELPER_LOG"
     fi
 }
 
@@ -140,6 +170,50 @@ ABORT_OUT="$OUTDIR/abort-$STAMP.mp4"
 launch_helper "$ABORT_OUT" 640 360 20 4 1 120 0x0
 run_client "$ABORT_OUT" 640 360 120 20 4 1 120 0x0 --abort >/dev/null
 check_abort "abort" "$ABORT_OUT"
+
+# --- Phase 1 failure cases: no partial publish, no artifacts ----------------
+DROP_AUDIO_OUT="$OUTDIR/drop-audio-$STAMP.mp4"
+launch_helper "$DROP_AUDIO_OUT" 640 360 20 4 1 120 0x0
+run_client "$DROP_AUDIO_OUT" 640 360 120 20 4 1 120 0x0 --drop-without-final >/dev/null 2>&1 || true
+check_no_artifacts "drop-without-final-audio" "$DROP_AUDIO_OUT" 1 "closed before an explicit FINAL"
+
+DROP_VIDEO_OUT="$OUTDIR/drop-video-$STAMP.mp4"
+launch_helper "$DROP_VIDEO_OUT" 640 360 20 4 1 120 0x0
+run_client "$DROP_VIDEO_OUT" 640 360 120 20 4 1 120 0x0 --no-audio --drop-without-final >/dev/null 2>&1 || true
+check_no_artifacts "drop-without-final-video" "$DROP_VIDEO_OUT" 1 "closed before an explicit FINAL"
+
+KILL_OUT="$OUTDIR/kill-after-$STAMP.mp4"
+launch_helper "$KILL_OUT" 640 360 20 4 1 120 0x0
+run_client "$KILL_OUT" 640 360 120 20 4 1 120 0x0 --kill-after 20 >/dev/null 2>&1 || true
+check_no_artifacts "kill-after" "$KILL_OUT" 1
+
+HUNG_OUT="$OUTDIR/hung-client-$STAMP.mp4"
+launch_helper "$HUNG_OUT" 640 360 20 4 1 120 0x0 --watchdog-seconds 2
+run_client "$HUNG_OUT" 640 360 1 20 4 1 120 0x0 --hung-client 5 >/dev/null 2>&1 || true
+check_no_artifacts "hung-client" "$HUNG_OUT" 1 "watchdog timeout"
+
+MISMATCH_FRAMES_OUT="$OUTDIR/mismatch-frames-$STAMP.mp4"
+launch_helper "$MISMATCH_FRAMES_OUT" 640 360 20 4 1 120 0x0
+run_client "$MISMATCH_FRAMES_OUT" 640 360 30 20 4 1 120 0x0 --final-count-mismatch frames >/dev/null 2>&1 || true
+check_no_artifacts "final-count-mismatch-frames" "$MISMATCH_FRAMES_OUT" 1 "frame count mismatch"
+
+MISMATCH_AUDIO_OUT="$OUTDIR/mismatch-audio-$STAMP.mp4"
+launch_helper "$MISMATCH_AUDIO_OUT" 640 360 20 4 1 120 0x0
+run_client "$MISMATCH_AUDIO_OUT" 640 360 30 20 4 1 120 0x0 --final-count-mismatch audio >/dev/null 2>&1 || true
+check_no_artifacts "final-count-mismatch-audio" "$MISMATCH_AUDIO_OUT" 1 "audio sample mismatch"
+
+# Fault injection: the helper's ffmpeg restart fails after a discard. It must
+# exit without std::terminate and without publishing a partial MP4.
+RESET_FAIL_OUT="$OUTDIR/reset-failure-$STAMP.mp4"
+launch_helper "$RESET_FAIL_OUT" 640 360 20 4 1 120 0x0 --test-fail-restart
+run_client "$RESET_FAIL_OUT" 640 360 120 20 4 1 120 0x0 --reset-after 10 >/dev/null 2>&1 || true
+wait_helper 60
+RESET_CODE=$?
+if [ "$RESET_CODE" -eq 1 ] && [ ! -e "$RESET_FAIL_OUT" ]; then
+    pass "reset-path-failure"
+else
+    fail "reset-path-failure" "helper exit $RESET_CODE; see $HELPER_LOG"
+fi
 
 # --- Invalid settings rejected before recording ----------------------------
 if "${HELPER_CMD[@]}" \

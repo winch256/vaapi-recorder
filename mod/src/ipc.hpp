@@ -47,8 +47,9 @@ public:
     bool discardAttempt(uint32_t generation, std::string& error);
     /// Discards the whole session; the helper exits without writing a video.
     bool abort(std::string& error);
-    /// Sends the explicit stop marker and waits for the helper's final status.
-    bool finish(protocol::FinalStatus& status, std::string& error);
+    /// Sends the explicit stop marker with expected counts and waits for final status.
+    bool finish(uint32_t frames, uint64_t audioSamples,
+                protocol::FinalStatus& status, std::string& error);
     void close();
     bool connected() const;
     std::string const& outputPath() const { return m_outputPath; }
@@ -73,14 +74,14 @@ public:
     bool sendPcm(uint8_t const* data, size_t size, uint32_t generation,
                  uint64_t sampleIndex, std::string& error);
     bool reset(uint32_t generation, std::string& error);
-    bool finish(std::string& error);
-    bool abort(std::string& error);
+    bool finish(uint32_t generation, uint64_t sampleIndex, std::string& error);
+    bool abort(uint32_t generation, std::string& error);
     void close();
     bool connected() const;
 
 private:
     bool sendControl(protocol::AudioMessageType type, uint32_t generation,
-                     std::string& error);
+                     uint64_t sampleIndex, std::string& error);
 
     SocketHandle m_socket = static_cast<SocketHandle>(-1);
 };

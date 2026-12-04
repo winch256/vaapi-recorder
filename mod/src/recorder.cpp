@@ -695,7 +695,9 @@ void Recorder::audioWorker(std::shared_ptr<Session> session) {
 
     if (session->audioAbortRequested.load(std::memory_order_acquire)) {
         std::string abortError;
-        if (!session->audioIpc.abort(abortError) && !abortError.empty()) {
+        if (!session->audioIpc.abort(
+                session->resetGeneration.load(std::memory_order_acquire),
+                abortError) && !abortError.empty()) {
             geode::log::warn("Could not abort audio stream: {}", abortError);
         }
     } else {
@@ -725,7 +727,9 @@ void Recorder::audioWorker(std::shared_ptr<Session> session) {
             session->audioSamplesSent.store(sent, std::memory_order_release);
         }
         std::string finishError;
-        if (!session->audioIpc.finish(finishError) && !finishError.empty()) {
+        if (!session->audioIpc.finish(
+                session->resetGeneration.load(std::memory_order_acquire),
+                sent, finishError) && !finishError.empty()) {
             reportError(finishError);
         }
     }
@@ -758,11 +762,27 @@ void Recorder::worker(std::shared_ptr<Session> session) {
         return;
     }
 
-    auto finalizeAndReport = [this, session]() {
+    auto finalizeAndReport = [this, session](uint32_t sentFrames) {
+        // The audio worker owns the final sample count. Wait for its drain (the
+        // helper rejects a FINAL whose counts do not match), but never block the
+        // video worker forever if the audio socket is wedged.
+        uint64_t audioSamples = 0;
+        if (session->settings.audioEnabled) {
+            const auto deadline = Clock::now() + std::chrono::seconds(5);
+            while (!session->audioDone.load(std::memory_order_acquire) &&
+                   Clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (!session->audioDone.load(std::memory_order_acquire)) {
+                geode::log::warn("Audio worker did not finish before FINAL; sending current count");
+            }
+            audioSamples = session->audioSamplesSent.load(std::memory_order_acquire);
+        }
+
         protocol::FinalStatus status;
         std::string finishError;
         const auto finalizeBegin = session->timingEnabled ? Clock::now() : Clock::time_point{};
-        bool gotStatus = session->ipc.finish(status, finishError);
+        bool gotStatus = session->ipc.finish(sentFrames, audioSamples, status, finishError);
         if (session->timingEnabled) {
             session->finalize.record(Clock::now() - finalizeBegin);
         }
@@ -793,7 +813,7 @@ void Recorder::worker(std::shared_ptr<Session> session) {
                 geode::log::warn("Could not request helper discard: {}", abortError);
             }
         } else {
-            finalizeAndReport();
+            finalizeAndReport(sent);
         }
         session->ipc.close();
         logFrameStats(*session, sent);
