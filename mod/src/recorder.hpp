@@ -11,6 +11,8 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stop_token>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -20,6 +22,14 @@
 
 namespace vaapi_recorder {
 
+enum class RecorderState {
+    Idle,
+    Starting,
+    Recording,
+    Finalizing,
+    Aborting,
+};
+
 struct RecorderSettings : StreamSettings {
     std::string helperPath;
     std::string ffmpegPath;
@@ -27,6 +37,11 @@ struct RecorderSettings : StreamSettings {
     uint32_t queueDepth = 3;
     bool audioEnabled = true;
     bool debugTiming = false;
+    // Cached with the session so per-frame hooks never query Mod settings.
+    double endscreenSeconds = 3.4;
+    bool autoStopOnMusic = false;
+    bool forceTps = false;
+    bool hidePreview = false;
 };
 
 /// Bounded single-producer/single-consumer frame handoff.
@@ -100,35 +115,59 @@ public:
     Recorder();
     ~Recorder();
 
+    /// Requests a recording. Returns immediately; the helper is spawned and the
+    /// sockets are connected on the owned lifecycle thread. `startedCallback`
+    /// fires on the main thread once capture may begin, and `errorCallback`
+    /// fires if the background start fails.
     bool start(RecorderSettings settings, std::string& error);
-    /// Finalizes and publishes the video.
-    void stop();
-    /// Ends the session and makes the helper discard all footage.
-    void cancel();
-    bool isRecording() const { return m_recording.load(std::memory_order_acquire); }
+    /// Finalizes and publishes the video. Returns false unless Recording.
+    bool stop();
+    /// Ends the session and makes the helper discard all footage. Returns false
+    /// once finalization has begun. Works during Starting as well as Recording.
+    bool cancel();
+    bool isRecording() const { return state() == RecorderState::Recording; }
+    bool isBusy() const { return state() != RecorderState::Idle; }
+    RecorderState state() const;
     /// Discards frames already queued but keeps recording for the next attempt.
     void discardFrames();
     void captureFrame(cocos2d::CCNode* node);
     void setErrorCallback(std::function<void(std::string)> callback);
     void setCompletionCallback(CompletionCallback callback);
+    void setStartedCallback(std::function<void()> callback);
+
+    // Immutable per-session snapshot read by the frame hooks. Return safe
+    // defaults when no session exists.
+    uint32_t fps() const;
+    double endscreenSeconds() const;
+    bool autoStopOnMusic() const;
+    bool forceTps() const;
+    bool hidePreview() const;
 
 private:
     struct Session;
 
-    void worker(std::shared_ptr<Session> session);
+    void lifecycle(std::stop_token stopToken);
+    void runSession(std::shared_ptr<Session> session);
+    void runVideoWorker(std::shared_ptr<Session> session);
     void audioWorker(std::shared_ptr<Session> session);
-    void teardown();
+    void finishSessionState(std::shared_ptr<Session> const& session);
+    void teardownCapture();
     void reportError(std::string const& error);
     void reportCompletion(bool ok, std::string message, std::string path);
+    void reportStarted();
     void logFrameStats(Session const& session, uint32_t sent) const;
 
     std::unique_ptr<RenderTexture> m_renderTexture;
     std::shared_ptr<Session> m_session;
-    std::atomic<Session*> m_currentSession{nullptr};
-    std::atomic<bool> m_recording{false};
-    std::atomic<bool> m_abortRequested{false};
+    std::jthread m_lifecycle;
+    std::mutex m_commandMutex;
+    std::condition_variable m_commandCv;
+    std::shared_ptr<Session> m_pendingSession;
+    bool m_shutdown = false;
+    std::atomic<RecorderState> m_state{RecorderState::Idle};
     std::function<void(std::string)> m_errorCallback;
     CompletionCallback m_completionCallback;
+    std::function<void()> m_startedCallback;
     cocos2d::CCDirectorDelegate* m_oldProjectionDelegate = nullptr;
     cocos2d::CCDirectorDelegate* m_newProjectionDelegate = nullptr;
 };

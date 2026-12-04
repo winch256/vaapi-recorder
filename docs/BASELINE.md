@@ -237,7 +237,10 @@ the matrix above; the tests land with the Phase 1/2 fixes.
 
 - **Phase 2 (async start):** in-game `startup total` (80.4–104.8 ms, worst
   104.82 ms) and `video connect` (54.5–60.4 ms); acceptance is `start()` well
-  under 50 ms, so most of `video connect` must leave the main thread.
+  under 50 ms, so most of `video connect` must leave the main thread. Phase 2
+  adds a `Start request` row for the remaining main-thread block; compare it
+  against `startup total` from this table rather than against the new async
+  request-to-recording total.
 - **Phase 3 (PBO):** in-game `frame` 1.791/2.303 ms and `readback` 1.663/2.047 ms
   (p50/p95) at 1080p/60 for queue depth 3, audio on; also `duplicated 0`,
   `dropped 0`, and audio `dropped 0`.

@@ -46,6 +46,7 @@ struct Recorder::Session {
     AudioQueue audio;
     IpcClient ipc;
     AudioIpcClient audioIpc;
+    std::jthread audioThread;
     std::atomic<uint32_t> captured{0};
     std::atomic<uint32_t> duplicated{0};
     std::atomic<uint32_t> dropped{0};
@@ -57,6 +58,15 @@ struct Recorder::Session {
     std::atomic<bool> audioDiscardRequested{false};
     std::atomic<bool> audioAbortRequested{false};
     std::atomic<bool> audioDone{false};
+    // Set by the lifecycle worker on failure/cancel, and by the main thread on
+    // stop/cancel. Either path makes the other side discard instead of commit.
+    std::atomic<bool> abortRequested{false};
+    std::atomic<bool> cancelRequested{false};
+    // Set on the main thread once the DSP, FBO, and projection delegate are
+    // torn down. The audio worker drains until this is true so it cannot miss
+    // the final DSP block.
+    std::atomic<bool> captureStopped{false};
+    std::atomic<bool> cleanupDone{false};
     // PCM before the first video frame is helper startup pre-roll, not part
     // of the take. The audio worker waits for this gate, then clears the ring
     // at the producer's current head so sample 0 matches video frame 0.
@@ -75,6 +85,7 @@ struct Recorder::Session {
     DurationHistogram frameTotal;
     DurationHistogram finalize;
     Clock::time_point startBegin;
+    double startupRequestMs = -1.0;
     double startupAudioMs = -1.0;
     double startupSpawnMs = -1.0;
     double startupVideoConnectMs = -1.0;
@@ -288,8 +299,56 @@ private:
     GLint m_oldRBO = 0;
 };
 
-Recorder::Recorder() = default;
-Recorder::~Recorder() = default;
+Recorder::Recorder() {
+    m_lifecycle = std::jthread([this](std::stop_token stopToken) {
+        lifecycle(std::move(stopToken));
+    });
+}
+
+Recorder::~Recorder() {
+    if (auto session = m_session) {
+        session->cancelRequested.store(true, std::memory_order_release);
+        session->abortRequested.store(true, std::memory_order_release);
+        session->audioAbortRequested.store(true, std::memory_order_release);
+        session->queue.stop();
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_commandMutex);
+        m_shutdown = true;
+    }
+    m_commandCv.notify_all();
+    m_lifecycle.request_stop();
+    if (m_lifecycle.joinable()) m_lifecycle.join();
+}
+
+RecorderState Recorder::state() const {
+    return m_state.load(std::memory_order_acquire);
+}
+
+uint32_t Recorder::fps() const {
+    auto session = m_session;
+    return session ? session->settings.fps : 60;
+}
+
+double Recorder::endscreenSeconds() const {
+    auto session = m_session;
+    return session ? session->settings.endscreenSeconds : 3.4;
+}
+
+bool Recorder::autoStopOnMusic() const {
+    auto session = m_session;
+    return session ? session->settings.autoStopOnMusic : false;
+}
+
+bool Recorder::forceTps() const {
+    auto session = m_session;
+    return session ? session->settings.forceTps : false;
+}
+
+bool Recorder::hidePreview() const {
+    auto session = m_session;
+    return session ? session->settings.hidePreview : false;
+}
 
 Recorder& Recorder::get() {
     static Recorder instance;
@@ -302,6 +361,10 @@ void Recorder::setErrorCallback(std::function<void(std::string)> callback) {
 
 void Recorder::setCompletionCallback(CompletionCallback callback) {
     m_completionCallback = std::move(callback);
+}
+
+void Recorder::setStartedCallback(std::function<void()> callback) {
+    m_startedCallback = std::move(callback);
 }
 
 void Recorder::reportError(std::string const& error) {
@@ -318,6 +381,20 @@ void Recorder::reportCompletion(bool ok, std::string message, std::string path) 
     if (callback) {
         geode::queueInMainThread([callback, ok, message, path] {
             callback(ok, message, path);
+        });
+    }
+}
+
+void Recorder::reportStarted() {
+    auto callback = m_startedCallback;
+    if (callback) {
+        // Check the state when the callback actually runs: the user may have
+        // stopped or cancelled while the start worker was handing off, and a
+        // "Recording started" notice after that would be misleading.
+        geode::queueInMainThread([this, callback] {
+            if (m_state.load(std::memory_order_acquire) == RecorderState::Recording) {
+                callback();
+            }
         });
     }
 }
@@ -360,23 +437,57 @@ void Recorder::logFrameStats(Session const& session, uint32_t sent) const {
         readback.p50Ms, readback.p95Ms, publish.p50Ms, publish.p95Ms,
         send.p50Ms, send.p95Ms, audioSend.p50Ms, audioSend.p95Ms);
     geode::log::info(
-        "Timing startup: total {:.2f} ms (audio {:.2f}, spawn {:.2f}, "
+        "Timing startup: request {:.2f} ms, total {:.2f} ms (audio {:.2f}, spawn {:.2f}, "
         "video connect {:.2f}, audio connect {:.2f}, setup {:.2f}); "
         "first frame {:.2f} ms; finalize {:.2f} ms (n={})",
-        session.startupTotalMs, session.startupAudioMs, session.startupSpawnMs,
-        session.startupVideoConnectMs, session.startupAudioConnectMs,
-        session.startupSetupMs, session.firstFrameMs.load(std::memory_order_relaxed),
+        session.startupRequestMs, session.startupTotalMs, session.startupAudioMs,
+        session.startupSpawnMs, session.startupVideoConnectMs,
+        session.startupAudioConnectMs, session.startupSetupMs,
+        session.firstFrameMs.load(std::memory_order_relaxed),
         finalize.count ? finalize.p50Ms : -1.0, finalize.count);
 }
 
+void Recorder::lifecycle(std::stop_token stopToken) {
+    for (;;) {
+        std::shared_ptr<Session> session;
+        {
+            std::unique_lock<std::mutex> lock(m_commandMutex);
+            m_commandCv.wait(lock, [this] {
+                return m_shutdown || m_pendingSession != nullptr;
+            });
+            if (m_shutdown || stopToken.stop_requested()) return;
+            session = std::move(m_pendingSession);
+            m_pendingSession.reset();
+        }
+        runSession(std::move(session));
+    }
+}
+
 bool Recorder::start(RecorderSettings settings, std::string& error) {
-    const auto startBegin = Clock::now();
-    if (m_recording.exchange(true)) {
-        error = "Recording is already active.";
+    RecorderState expected = RecorderState::Idle;
+    if (!m_state.compare_exchange_strong(expected, RecorderState::Starting,
+                                         std::memory_order_acq_rel)) {
+        switch (expected) {
+            case RecorderState::Starting:
+                error = "Recording is already starting.";
+                break;
+            case RecorderState::Recording:
+                error = "Recording is already active.";
+                break;
+            case RecorderState::Finalizing:
+                error = "The previous recording is still finalizing.";
+                break;
+            case RecorderState::Aborting:
+                error = "The previous recording is still shutting down.";
+                break;
+            default:
+                error = "Recorder is busy.";
+                break;
+        }
         return false;
     }
-    m_abortRequested.store(false, std::memory_order_release);
 
+    const auto startBegin = Clock::now();
     auto session = std::make_shared<Session>();
     session->settings = std::move(settings);
     session->startBegin = startBegin;
@@ -394,7 +505,7 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
         uint32_t rate = 0;
         uint32_t channels = 0;
         if (!AudioCapture::get().start(&session->audio, rate, channels, error)) {
-            m_recording.store(false);
+            m_state.store(RecorderState::Idle, std::memory_order_release);
             return false;
         }
         session->settings.audioSampleRate = rate;
@@ -404,6 +515,154 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
         session->settings.audioChannels = 0;
     }
     session->startupAudioMs = elapsedMs(startBegin);
+
+    // The frame queue, FBO, and projection delegate are main-thread resources.
+    // Create them before the worker wakes so the first captured frame has a
+    // destination, but do not expose Recording until the sockets are ready.
+    const auto setupBegin = Clock::now();
+    auto frameSize = static_cast<size_t>(session->settings.width) *
+                     session->settings.height * 4u;
+    session->queue.reset(session->settings.queueDepth, frameSize);
+
+    m_session = session;
+    m_renderTexture = std::make_unique<RenderTexture>(
+        session->settings.width, session->settings.height);
+    m_renderTexture->begin();
+
+    auto director = cocos2d::CCDirector::sharedDirector();
+    m_oldProjectionDelegate = director->m_pProjectionDelegate;
+    m_newProjectionDelegate = new ProjectionDelegate();
+    director->m_pProjectionDelegate = m_newProjectionDelegate;
+    session->startupSetupMs = elapsedMs(setupBegin);
+
+    geode::log::info(
+        "Recording requested: {}x{}@{} -> {} (AV1 CQP {}, async_depth {}, b_depth {}, gop {}, "
+        "tiles {}x{}, frame queue {}, audio {})",
+        session->settings.width, session->settings.height, session->settings.fps,
+        session->settings.output, session->settings.quality, session->settings.asyncDepth,
+        session->settings.bDepth, session->settings.gop, session->settings.tileColumns,
+        session->settings.tileRows, session->settings.queueDepth,
+        session->settings.audioSampleRate
+            ? std::to_string(session->settings.audioSampleRate) + " Hz/" +
+                  std::to_string(session->settings.audioChannels) + " ch"
+            : "disabled");
+
+    // The game-thread cost of a start request. Everything after this point is
+    // spawn/connect/handshake on the lifecycle worker.
+    session->startupRequestMs = elapsedMs(startBegin);
+    if (session->timingEnabled) {
+        geode::log::info("Start request: {:.2f} ms on the main thread",
+                         session->startupRequestMs);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_commandMutex);
+        m_pendingSession = session;
+    }
+    m_commandCv.notify_one();
+    return true;
+}
+
+void Recorder::teardownCapture() {
+    // Stop new PCM from entering the ring, but leave already buffered samples
+    // for the audio worker to drain. Audio is no longer paced by video frames.
+    AudioCapture::get().stop();
+    if (m_session) {
+        m_session->captureStopped.store(true, std::memory_order_release);
+        m_session->queue.stop();
+    }
+
+    if (m_renderTexture) {
+        m_renderTexture->end();
+        m_renderTexture.reset();
+    }
+
+    auto director = cocos2d::CCDirector::sharedDirector();
+    if (m_newProjectionDelegate && director->m_pProjectionDelegate == m_newProjectionDelegate) {
+        director->m_pProjectionDelegate = m_oldProjectionDelegate;
+        delete m_newProjectionDelegate;
+    }
+    m_newProjectionDelegate = nullptr;
+    m_oldProjectionDelegate = nullptr;
+    director->setProjection(cocos2d::kCCDirectorProjection2D);
+}
+
+bool Recorder::stop() {
+    RecorderState expected = RecorderState::Recording;
+    if (!m_state.compare_exchange_strong(expected, RecorderState::Finalizing,
+                                         std::memory_order_acq_rel)) {
+        return false;
+    }
+    teardownCapture();
+    if (m_session) m_session->cleanupDone.store(true, std::memory_order_release);
+    geode::log::info("Recording stopped; helper is finalizing the file.");
+    return true;
+}
+
+bool Recorder::cancel() {
+    for (;;) {
+        const auto current = m_state.load(std::memory_order_acquire);
+        if (current == RecorderState::Idle || current == RecorderState::Finalizing) {
+            return false;
+        }
+        if (current == RecorderState::Aborting) return true;
+
+        auto session = m_session;
+        if (session) {
+            session->cancelRequested.store(true, std::memory_order_release);
+            session->abortRequested.store(true, std::memory_order_release);
+            session->audioAbortRequested.store(true, std::memory_order_release);
+        }
+
+        RecorderState expected = current;
+        if (!m_state.compare_exchange_strong(expected, RecorderState::Aborting,
+                                             std::memory_order_acq_rel)) {
+            // The start worker moved Starting -> Recording; retry on that path.
+            continue;
+        }
+
+        teardownCapture();
+        if (session) session->cleanupDone.store(true, std::memory_order_release);
+        geode::log::info(current == RecorderState::Starting
+            ? "Recording start cancelled; no footage will be written."
+            : "Recording cancelled; helper will discard the footage.");
+        return true;
+    }
+}
+
+void Recorder::finishSessionState(std::shared_ptr<Session> const& session) {
+    // Always finish on the main thread: m_session, the FBO, and the projection
+    // delegate are main-thread state. The lambda also covers start failures,
+    // where the background worker exits before capture was ever torn down.
+    geode::queueInMainThread([this, session] {
+        if (m_session == session) {
+            if (!session->cleanupDone.exchange(true, std::memory_order_acq_rel)) {
+                teardownCapture();
+            }
+            m_session.reset();
+        }
+
+        // Only clear the states this session can be in; never clobber a newer
+        // session. Starting covers spawn/connect/handshake failure, where the
+        // worker exits before recording ever began.
+        RecorderState expected = RecorderState::Aborting;
+        if (!m_state.compare_exchange_strong(expected, RecorderState::Idle,
+                                             std::memory_order_acq_rel)) {
+            expected = RecorderState::Finalizing;
+            if (!m_state.compare_exchange_strong(expected, RecorderState::Idle,
+                                                 std::memory_order_acq_rel)) {
+                expected = RecorderState::Starting;
+                m_state.compare_exchange_strong(expected, RecorderState::Idle,
+                                                std::memory_order_acq_rel);
+            }
+        }
+    });
+}
+
+void Recorder::runSession(std::shared_ptr<Session> session) {
+    auto canceled = [&] {
+        return session->cancelRequested.load(std::memory_order_acquire);
+    };
 
     LaunchInfo launch;
     launch.helperPath = session->settings.helperPath;
@@ -426,58 +685,71 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
     launch.tileGroups = session->settings.tileGroups;
     launch.debugTiming = session->settings.debugTiming;
 
-    if (!spawnHelper(launch, error)) {
-        AudioCapture::get().stop();
-        m_recording.store(false);
-        return false;
+    std::string error;
+    if (canceled()) {
+        finishSessionState(session);
+        return;
     }
-    session->startupSpawnMs = elapsedMs(startBegin);
+    if (!spawnHelper(launch, error)) {
+        if (!canceled()) reportError(error);
+        finishSessionState(session);
+        return;
+    }
+    session->startupSpawnMs = elapsedMs(session->startBegin);
 
     // The helper opens its PCM listener only after the video handshake, so the
-    // video socket must be connected before audio starts retrying. The worker
-    // below reuses this connection instead of opening a second one.
+    // video socket must be connected before audio starts retrying.
     const auto videoConnectBegin = Clock::now();
-    if (!session->ipc.connect(session->settings, error)) {
-        AudioCapture::get().stop();
-        m_recording.store(false);
-        return false;
+    if (!session->ipc.connect(session->settings, error, &session->cancelRequested)) {
+        if (!canceled()) reportError(error);
+        finishSessionState(session);
+        return;
     }
     session->startupVideoConnectMs = elapsedMs(videoConnectBegin);
 
     if (session->settings.audioEnabled) {
-        // connectLoopback retries here, keeping FMOD's callback independent of
-        // native helper startup timing.
         const auto audioConnectBegin = Clock::now();
         if (!session->audioIpc.connect(session->settings.audioPort, session->settings.token,
                                        session->settings.audioSampleRate,
-                                       session->settings.audioChannels, error)) {
+                                       session->settings.audioChannels, error,
+                                       &session->cancelRequested)) {
             std::string abortError;
             session->ipc.abort(abortError);
             session->ipc.close();
-            AudioCapture::get().stop();
-            m_recording.store(false);
-            return false;
+            if (!canceled()) reportError(error);
+            finishSessionState(session);
+            return;
         }
         session->startupAudioConnectMs = elapsedMs(audioConnectBegin);
     }
 
-    const auto setupBegin = Clock::now();
-    auto frameSize = static_cast<size_t>(session->settings.width) *
-                     session->settings.height * 4u;
-    session->queue.reset(session->settings.queueDepth, frameSize);
+    RecorderState expected = RecorderState::Starting;
+    if (!m_state.compare_exchange_strong(expected, RecorderState::Recording,
+                                         std::memory_order_acq_rel)) {
+        // cancel() won the race while the sockets were being prepared.
+        std::string abortError;
+        session->ipc.abort(abortError);
+        session->ipc.close();
+        session->audioIpc.close();
+        finishSessionState(session);
+        return;
+    }
 
-    m_session = session;
-    m_currentSession.store(session.get(), std::memory_order_release);
-    m_renderTexture = std::make_unique<RenderTexture>(
-        session->settings.width, session->settings.height);
-    m_renderTexture->begin();
+    if (session->cancelRequested.load(std::memory_order_acquire)) {
+        // cancel() set the flag just before the state flipped to Recording.
+        // Discard instead of announcing a session the user already stopped.
+        expected = RecorderState::Recording;
+        m_state.compare_exchange_strong(expected, RecorderState::Aborting,
+                                        std::memory_order_acq_rel);
+        std::string abortError;
+        session->ipc.abort(abortError);
+        session->ipc.close();
+        session->audioIpc.close();
+        finishSessionState(session);
+        return;
+    }
 
-    auto director = cocos2d::CCDirector::sharedDirector();
-    m_oldProjectionDelegate = director->m_pProjectionDelegate;
-    m_newProjectionDelegate = new ProjectionDelegate();
-    director->m_pProjectionDelegate = m_newProjectionDelegate;
-    session->startupSetupMs = elapsedMs(setupBegin);
-
+    session->startupTotalMs = elapsedMs(session->startBegin);
     geode::log::info(
         "Recording started: {}x{}@{} -> {} (AV1 CQP {}, async_depth {}, b_depth {}, gop {}, "
         "tiles {}x{}, frame queue {}, audio {})",
@@ -489,81 +761,43 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
             ? std::to_string(session->settings.audioSampleRate) + " Hz/" +
                   std::to_string(session->settings.audioChannels) + " ch"
             : "disabled");
-
-    session->startupTotalMs = elapsedMs(startBegin);
     if (session->timingEnabled) {
         geode::log::info(
-            "Startup timing: total {:.2f} ms (audio {:.2f}, spawn {:.2f}, "
+            "Startup timing: request {:.2f} ms, total {:.2f} ms (audio {:.2f}, spawn {:.2f}, "
             "video connect {:.2f}, audio connect {:.2f}, setup {:.2f})",
-            session->startupTotalMs, session->startupAudioMs,
+            session->startupRequestMs, session->startupTotalMs, session->startupAudioMs,
             session->startupSpawnMs, session->startupVideoConnectMs,
             session->startupAudioConnectMs, session->startupSetupMs);
     }
 
     if (session->settings.audioEnabled) {
-        std::thread([this, session] { audioWorker(session); }).detach();
+        session->audioThread = std::jthread([this, session] { audioWorker(session); });
     }
-    std::thread([this, session] { worker(session); }).detach();
-    return true;
-}
+    reportStarted();
+    runVideoWorker(session);
 
-void Recorder::teardown() {
-    // Stop new PCM from entering the ring, but leave already buffered samples
-    // for the audio worker to drain. Audio is no longer paced by video frames.
-    AudioCapture::get().stop();
-    if (m_session) m_session->queue.stop();
-
-    if (m_renderTexture) {
-        m_renderTexture->end();
-        m_renderTexture.reset();
-    }
-
-    auto director = cocos2d::CCDirector::sharedDirector();
-    if (m_newProjectionDelegate && director->m_pProjectionDelegate == m_newProjectionDelegate) {
-        director->m_pProjectionDelegate = m_oldProjectionDelegate;
-        delete m_newProjectionDelegate;
-    }
-    m_newProjectionDelegate = nullptr;
-    m_oldProjectionDelegate = nullptr;
-    director->setProjection(cocos2d::kCCDirectorProjection2D);
-}
-
-void Recorder::stop() {
-    if (!m_recording.exchange(false)) return;
-    teardown();
-    geode::log::info("Recording stopped; helper is finalizing the file.");
-}
-
-void Recorder::cancel() {
-    // Set the flag before clearing m_recording: both workers exit their loops
-    // as soon as they see m_recording false, and must already know to discard.
-    auto* session = m_session.get();
-    if (session) session->audioAbortRequested.store(true, std::memory_order_release);
-    m_abortRequested.store(true, std::memory_order_release);
-    if (!m_recording.exchange(false, std::memory_order_acq_rel)) {
-        m_abortRequested.store(false, std::memory_order_release);
-        if (session) session->audioAbortRequested.store(false, std::memory_order_release);
-        return;
-    }
-    teardown();
-    geode::log::info("Recording cancelled; helper will discard the footage.");
+    if (session->audioThread.joinable()) session->audioThread.join();
+    session->ipc.close();
+    session->audioIpc.close();
+    finishSessionState(session);
 }
 
 void Recorder::discardFrames() {
-    if (!m_recording.load(std::memory_order_acquire) || !m_session) return;
+    auto session = m_session;
+    if (!session || !isRecording()) return;
     // One generation is shared by both streams. The video worker sends it in
     // the reset frame payload; the audio worker sends it on the PCM socket.
-    const uint32_t generation = m_session->audioGeneration.fetch_add(1) + 1u;
-    m_session->resetGeneration.store(generation, std::memory_order_release);
-    m_session->audioDiscardRequested.store(true, std::memory_order_release);
-    m_session->queue.requestDiscard();
-    m_session->audio.clear();
-    m_session->captured.store(0, std::memory_order_release);
+    const uint32_t generation = session->audioGeneration.fetch_add(1) + 1u;
+    session->resetGeneration.store(generation, std::memory_order_release);
+    session->audioDiscardRequested.store(true, std::memory_order_release);
+    session->queue.requestDiscard();
+    session->audio.clear();
+    session->captured.store(0, std::memory_order_release);
 }
 
 void Recorder::captureFrame(cocos2d::CCNode* node) {
     auto session = m_session;
-    if (!session || !m_recording.load(std::memory_order_acquire)) return;
+    if (!session || !isRecording()) return;
 
     const auto frameBegin = session->timingEnabled ? Clock::now() : Clock::time_point{};
     size_t slot = FrameQueue::kDuplicate;
@@ -619,9 +853,6 @@ void Recorder::captureFrame(cocos2d::CCNode* node) {
 void Recorder::audioWorker(std::shared_ptr<Session> session) {
     geode::utils::thread::setName("VAAPI Recorder Audio");
 
-    auto isCurrent = [this, session] {
-        return m_currentSession.load(std::memory_order_acquire) == session.get();
-    };
     const uint32_t channels = session->settings.audioChannels;
     constexpr uint32_t kChunkFrames = 4096;
     session->audioScratch.resize(static_cast<size_t>(kChunkFrames) * channels);
@@ -632,9 +863,11 @@ void Recorder::audioWorker(std::shared_ptr<Session> session) {
 
     auto fail = [&](std::string const& message) {
         session->audioAbortRequested.store(true, std::memory_order_release);
-        m_abortRequested.store(true, std::memory_order_release);
-        if (isCurrent()) m_recording.store(false, std::memory_order_release);
+        session->abortRequested.store(true, std::memory_order_release);
         session->queue.stop();
+        RecorderState expected = RecorderState::Recording;
+        m_state.compare_exchange_strong(expected, RecorderState::Aborting,
+                                        std::memory_order_acq_rel);
         reportError(message);
     };
 
@@ -676,11 +909,11 @@ void Recorder::audioWorker(std::shared_ptr<Session> session) {
         return true;
     };
 
-    while (m_recording.load(std::memory_order_acquire)) {
-        if (session->audioAbortRequested.load(std::memory_order_acquire)) break;
+    while (!session->audioAbortRequested.load(std::memory_order_acquire)) {
         if (!session->audioGateOpen.load(std::memory_order_acquire)) {
             // Nothing has been captured yet, so any PCM in the ring is
             // pre-roll. Do not publish it before video frame 0 exists.
+            if (session->captureStopped.load(std::memory_order_acquire)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
@@ -689,6 +922,9 @@ void Recorder::audioWorker(std::shared_ptr<Session> session) {
         }
         if (!pump()) break;
         if (!session->audio.hasPending()) {
+            // captureStopped is published only after the DSP has been removed,
+            // so once it is set and the ring is empty this is the real tail.
+            if (session->captureStopped.load(std::memory_order_acquire)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
@@ -736,31 +972,20 @@ void Recorder::audioWorker(std::shared_ptr<Session> session) {
     session->audioDone.store(true, std::memory_order_release);
 }
 
-void Recorder::worker(std::shared_ptr<Session> session) {
+void Recorder::runVideoWorker(std::shared_ptr<Session> session) {
     geode::utils::thread::setName("VAAPI Recorder IPC");
 
-    auto isCurrent = [this, session] {
-        return m_currentSession.load(std::memory_order_acquire) == session.get();
-    };
-    auto abort = [this, session, isCurrent](std::string const& message, uint32_t sent) {
+    auto abort = [this, session](std::string const& message, uint32_t sent) {
+        session->abortRequested.store(true, std::memory_order_release);
         session->audioAbortRequested.store(true, std::memory_order_release);
-        if (isCurrent()) {
-            m_recording.store(false);
-            AudioCapture::get().stop();
-        }
         session->queue.stop();
         session->ipc.close();
         reportError(message);
         logFrameStats(*session, sent);
+        RecorderState expected = RecorderState::Recording;
+        m_state.compare_exchange_strong(expected, RecorderState::Aborting,
+                                        std::memory_order_acq_rel);
     };
-
-    std::string error;
-    // start() connects synchronously so the helper can open its PCM listener
-    // before the audio client retries. Keep this fallback for robustness.
-    if (!session->ipc.connected() && !session->ipc.connect(session->settings, error)) {
-        abort(error, 0);
-        return;
-    }
 
     auto finalizeAndReport = [this, session](uint32_t sentFrames) {
         // The audio worker owns the final sample count. Wait for its drain (the
@@ -806,11 +1031,13 @@ void Recorder::worker(std::shared_ptr<Session> session) {
     };
 
     auto finishSession = [this, session, finalizeAndReport](uint32_t sent) {
-        if (m_abortRequested.exchange(false, std::memory_order_acq_rel)) {
+        if (session->abortRequested.load(std::memory_order_acquire)) {
             session->audioAbortRequested.store(true, std::memory_order_release);
-            std::string abortError;
-            if (!session->ipc.abort(abortError)) {
-                geode::log::warn("Could not request helper discard: {}", abortError);
+            if (session->ipc.connected()) {
+                std::string abortError;
+                if (!session->ipc.abort(abortError)) {
+                    geode::log::warn("Could not request helper discard: {}", abortError);
+                }
             }
         } else {
             finalizeAndReport(sent);
@@ -819,7 +1046,7 @@ void Recorder::worker(std::shared_ptr<Session> session) {
         logFrameStats(*session, sent);
     };
 
-    if (!m_recording.load() || !isCurrent()) {
+    if (m_state.load(std::memory_order_acquire) != RecorderState::Recording) {
         session->queue.stop();
         finishSession(0);
         return;
@@ -827,6 +1054,7 @@ void Recorder::worker(std::shared_ptr<Session> session) {
 
     uint32_t index = 0;
     uint64_t frameGeneration = session->queue.generation();
+    std::string error;
 
     auto handleDiscard = [&]() -> bool {
         if (!session->queue.consumeDiscard()) return true;
@@ -843,7 +1071,7 @@ void Recorder::worker(std::shared_ptr<Session> session) {
         return true;
     };
 
-    while (m_recording.load() && isCurrent()) {
+    while (m_state.load(std::memory_order_acquire) == RecorderState::Recording) {
         if (!handleDiscard()) return;
 
         FrameQueue::Message message;

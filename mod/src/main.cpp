@@ -95,7 +95,6 @@ bool g_popupShown = false;
 bool g_capturing = false;
 bool g_pendingRecord = false;
 bool g_diedWhileRecording = false;
-bool g_autoStopOnMusic = false;
 bool g_waitingForMusic = false;
 bool g_musicQueryWarned = false;
 constexpr int kRecordMenuTag = 0x52454331; // "RECP"
@@ -145,7 +144,8 @@ void resetCaptureTiming() {
 }
 
 void startRecording() {
-    if (Recorder::get().isRecording()) return;
+    auto& recorder = Recorder::get();
+    if (recorder.isBusy()) return;
 
     auto* playLayer = PlayLayer::get();
     if (!playLayer || !playLayer->m_level) {
@@ -155,7 +155,6 @@ void startRecording() {
 
     resetCaptureTiming();
     g_diedWhileRecording = false;
-    g_autoStopOnMusic = stringSetting("auto-stop-mode") == "Delay + music end";
 
     RecorderSettings settings;
     // Always capture the game's real framebuffer so the video matches what the
@@ -188,6 +187,12 @@ void startRecording() {
     settings.flags = protocol::FrameFlags::None;
     settings.audioEnabled = boolSetting("record-audio");
     settings.debugTiming = boolSetting("debug-timing");
+    // Snapshot the per-frame auto-stop/visual settings with the session. The
+    // game hooks then read these without touching Mod storage every frame.
+    settings.endscreenSeconds = std::clamp(doubleSetting("endscreen-seconds"), 0.0, 30.0);
+    settings.autoStopOnMusic = stringSetting("auto-stop-mode") == "Delay + music end";
+    settings.forceTps = boolSetting("force-tps");
+    settings.hidePreview = boolSetting("hide-preview");
     settings.port = static_cast<uint16_t>(std::clamp<int64_t>(intSetting("ipc-port"), 1024, 65535));
     // PCM uses the adjacent port on the same loopback interface. Keep the
     // pair adjacent so users only need to configure one port.
@@ -214,19 +219,40 @@ void startRecording() {
         return;
     }
 
-    notify("Recording started.", geode::NotificationIcon::Success);
+    notify("Starting recording...", geode::NotificationIcon::Info);
 }
 
 void stopRecording(bool discard = false) {
-    if (!Recorder::get().isRecording()) return;
-    if (discard) {
-        Recorder::get().cancel();
-    } else {
-        Recorder::get().stop();
+    auto& recorder = Recorder::get();
+    switch (recorder.state()) {
+        case RecorderState::Idle:
+            return;
+        case RecorderState::Finalizing:
+            notify("Recording is still finalizing the previous take.",
+                   geode::NotificationIcon::Info);
+            return;
+        case RecorderState::Aborting:
+            return;
+        case RecorderState::Starting:
+            // Nothing has been captured yet; treat stop as a clean cancel.
+            if (recorder.cancel()) {
+                notify("Recording cancelled; footage discarded.",
+                       geode::NotificationIcon::Info);
+            }
+            return;
+        case RecorderState::Recording:
+            break;
     }
-    notify(discard ? "Recording cancelled; footage discarded."
-                   : "Stopping recording; finalizing AV1 video...",
-           geode::NotificationIcon::Info);
+
+    if (discard) {
+        if (recorder.cancel()) {
+            notify("Recording cancelled; footage discarded.",
+                   geode::NotificationIcon::Info);
+        }
+    } else if (recorder.stop()) {
+        notify("Stopping recording; finalizing AV1 video...",
+               geode::NotificationIcon::Info);
+    }
 }
 
 void consumePendingRecord() {
@@ -292,6 +318,9 @@ $on_mod(Loaded) {
                 notify("Recording failed: " + message, geode::NotificationIcon::Error);
             }
         });
+    Recorder::get().setStartedCallback([] {
+        notify("Recording started.", geode::NotificationIcon::Success);
+    });
 }
 
 $on_game(Loaded) {
@@ -305,7 +334,7 @@ $on_game(Loaded) {
                 return;
             }
 
-            if (Recorder::get().isRecording()) {
+            if (Recorder::get().isBusy()) {
                 stopRecording();
                 return;
             }
@@ -318,7 +347,7 @@ $on_game(Loaded) {
 
 class $modify(SchedulerHook, cocos2d::CCScheduler) {
     void update(float dt) {
-        if (!Recorder::get().isRecording() || !boolSetting("force-tps")) {
+        if (!Recorder::get().isRecording() || !Recorder::get().forceTps()) {
             g_tpsAccumulator = 0.0;
             cocos2d::CCScheduler::update(dt);
             return;
@@ -355,12 +384,13 @@ class $modify(GameLayerHook, GJBaseGameLayer) {
             return;
         }
 
-        float endscreen = static_cast<float>(doubleSetting("endscreen-seconds"));
+        float endscreen = static_cast<float>(Recorder::get().endscreenSeconds());
+        bool autoStopOnMusic = Recorder::get().autoStopOnMusic();
         if (g_levelDone) {
             if (g_afterEndTimer > endscreen && !g_popupShown) {
-                if (!g_autoStopOnMusic || !isBackgroundMusicPlaying()) {
+                if (!autoStopOnMusic || !isBackgroundMusicPlaying()) {
                     g_popupShown = true;
-                    if (g_autoStopOnMusic) {
+                    if (autoStopOnMusic) {
                         log::info("Auto-stop at {:.2f}s after level end: background music stopped",
                                   g_afterEndTimer);
                     }
@@ -377,7 +407,7 @@ class $modify(GameLayerHook, GJBaseGameLayer) {
             g_afterEndTimer += dt;
         }
 
-        float fps = static_cast<float>(std::max<int64_t>(1, intSetting("fps")));
+        float fps = static_cast<float>(std::max<uint32_t>(1, Recorder::get().fps()));
         float timewarp = std::max(0.0001f, m_gameState.m_timeWarp);
         g_totalTime += dt;
 
@@ -397,7 +427,7 @@ class $modify(GameLayerHook, GJBaseGameLayer) {
     void visit() {
         // EclipseMenu suppresses the on-screen preview while capturing, but
         // its toggle is optional. Mirror that with our own setting.
-        if (Recorder::get().isRecording() && boolSetting("hide-preview") && !g_capturing) return;
+        if (Recorder::get().isRecording() && Recorder::get().hidePreview() && !g_capturing) return;
         GJBaseGameLayer::visit();
     }
 };

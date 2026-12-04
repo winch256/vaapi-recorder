@@ -32,13 +32,35 @@ covers the runtime process/data-flow design.
 
 ## Why this split
 
-* Geode mods are Windows DLLs; they cannot `fork()`, `exec()`, or call libva directly. Wine's `start /unix` bridges to a native ELF.
+* Geode mods are Windows DLLs; they cannot `fork()`, `exec()`, or call libva directly. Wine's `start /unix` bridges to a native ELF. The mod writes a per-session bootstrap script under the sandbox `/tmp` (`Z:\\tmp` from Wine) so helper/output paths with spaces and shell metacharacters survive the launch; the `start /unix` command line itself stays space-free.
 * The encoder stays native so it can use the sandbox's ffmpeg and `/dev/dri` without Wine/libva interop.
 * Everything runs **inside** the same Flatpak sandbox, so no host process or extra permission is involved. The Windows mod never opens Unix paths itself; the ack carries the planned path and `FinalStatus` reports the path actually written to storage.
 
+## Mod session lifecycle
+
+`Recorder` is a single state machine: `Idle -> Starting -> Recording ->
+Finalizing -> Idle`, plus `Aborting`. `start()` does only main-thread work
+(validate the level, snapshot settings, attach the audio DSP, allocate the frame
+ring, create the FBO/projection delegate) and then queues the session to one
+owned lifecycle thread. That thread spawns the helper, connects both loopback
+sockets, and completes the v9 handshake; only then does the state become
+`Recording` and the started callback fire. `captureFrame()` and the auto-stop
+hooks require `Recording`, so frames and stop timers cannot run during
+`Starting`.
+
+`stop()` moves `Recording -> Finalizing` and tears down capture immediately;
+the lifecycle thread drains the frame/audio queues and waits for `FinalStatus`
+before the state returns to `Idle`. `cancel()` moves `Starting` or `Recording`
+to `Aborting`, sets the session abort flags (interrupting connect retries if the
+helper is still starting), and discards the attempt. `isBusy()` covers every
+non-idle state, so a second start is refused until the previous helper, sockets,
+workers, and output path are released. The timer and visual settings used by the
+per-frame hooks live in the session snapshot, so changes apply to the next
+session only.
+
 ## Capture path (adapted from EclipseMenu)
 
-1. `start()` allocates a bounded ring of `Frame Queue Depth` RGBA buffers (default 3) plus an FBO with an RGBA8 texture.
+1. `start()` allocates a bounded ring of `Frame Queue Depth` RGBA buffers (default 3) plus an FBO with an RGBA8 texture. It returns as soon as that main-thread preparation is done; the helper launch and socket handshake run on the lifecycle worker. Frames are not captured until the session reaches `Recording`.
 2. If **Record Game Audio** is enabled, `AudioCapture` attaches a pass-through custom DSP to FMOD's master channel group. It copies audio unchanged to the speakers and publishes the final stereo mix into a 16-second lock-free `AudioQueue` ring without allocating or blocking on the audio thread. The audio worker stays gated until the first real video frame is published; at that point the ring is cleared at the producer's current head, so startup pre-roll is discarded and sample 0 matches video frame 0.
 3. A `CCDirectorDelegate` replaces `updateProjection()` so the FBO render uses an inverted-Y orthographic projection; combined with `glReadPixels`' bottom-up rows, the video ends up upright.
 4. On each output frame tick (`GJBaseGameLayer::update`):
@@ -59,10 +81,11 @@ When `force-tps` is enabled, `CCScheduler::update` consumes real elapsed time in
 
 ## Threading
 
-* **Game/main thread:** hooks, FBO render, `glReadPixels`, reserving/publishing ring slots. Never touches a socket and never waits on the worker.
+* **Game/main thread:** hooks, FBO render, `glReadPixels`, reserving/publishing ring slots, settings snapshot, and capture teardown. Never touches a socket and never waits for helper startup or the workers.
 * **FMOD audio thread:** calls the pass-through DSP, copies interleaved stereo PCM into the session's lock-free `AudioQueue`, and never allocates or waits on IPC.
-* **Video worker:** one detached thread owns the Winsock2 video socket and frame queue. It sends real or duplicate video frames, handles discard controls/acks, then waits for final status.
-* **Audio worker:** a second detached thread owns the dedicated PCM socket and scratch buffer. It waits for the first-frame gate, then drains the ring continuously, sends sample-indexed chunks, applies generation resets, and finally drains the DSP tail and sends the audio final marker with the final sample count. A shared-pointer session keeps buffers alive until both workers finish.
+* **Lifecycle worker:** one owned `std::jthread` per `Recorder`. It owns spawn, both connect loops, the v9 handshake, the video send loop, and finalization; it joins the session's audio worker before returning to `Idle`.
+* **Video worker:** the lifecycle worker itself sends real or duplicate video frames on the Winsock2 video socket, handles discard controls/acks, then waits for the final status.
+* **Audio worker:** an owned `std::jthread` inside the session owns the dedicated PCM socket and scratch buffer. It waits for the first-frame gate, then drains the ring continuously, sends sample-indexed chunks, applies generation resets, and finally drains the DSP tail and sends the audio final marker with the final sample count. The `shared_ptr<Session>` keeps buffers alive until both workers finish; the destructor aborts, stops the queue, and joins the lifecycle worker.
 * **Helper process:** one thread reads the video socket, another reads the PCM socket; ffmpeg video encoding runs as a child reading one pipe, then a short second ffmpeg process muxes the RAM video and PCM in RAM.
 
 ## Direct encoding settings
@@ -84,6 +107,10 @@ Rate control stays fixed at CQP. `0` is not exposed for `-global_quality` becaus
 
 | Failure | Behavior |
 |---|---|
+| Start requested while busy | `start()` returns false with a state-specific message; the active session's port/output are never reused. |
+| Spawn/bootstrap failure | Lifecycle worker reports the error, tears down main-thread capture on the next frame, returns `Starting` to `Idle`, and never starts capture. |
+| Connect/handshake failure | Same as spawn failure: error notification before any frame is captured, no helper session left behind. |
+| Cancel while `Starting` | Session abort flags interrupt both connect retries; if the handshake already won the race the socket is aborted; no MP4, status, or log artifact is produced. |
 | Helper cannot bind/port busy | Status JSON written; mod shows an error notification. |
 | Handshake rejected | Helper sends rejected ack; mod reports error. |
 | Socket error mid-recording | Mod stops capture and reports an error; the helper discards the RAM video and leaves no MP4, status, or log artifact. |

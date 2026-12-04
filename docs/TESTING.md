@@ -142,7 +142,9 @@ Expected client output includes `discarded 30 frames; continuing generation 1 at
 
 With GD running in the bottle, start a recording and check:
 
-* A `vaapi-recorder-helper` native process exists.
+* A `vaapi-recorder-helper` native process exists. The Geode log shows the generated
+  `/tmp/vaapi-recorder-launch-<token>.sh` bootstrap path; that script removes
+  itself before `exec`ing the helper, so no launch script is left behind.
 * Geode log shows `Recording started ... AV1 CQP ..., async_depth ..., b_depth ..., gop ..., tiles ..., audio 48000 Hz/2 ch` (or `audio disabled`) and `Audio tap attached: ... s lock-free ring` when audio is enabled.
 * The level info screen shows a small **REC** button in the top-left corner, below the back button, without covering level stats or play controls.
 * Stopping produces an in-game "Recording saved: <filename>" notice with the path from `FinalStatus` (not just the earlier ack).
@@ -151,6 +153,40 @@ With GD running in the bottle, start a recording and check:
 * No orphan helper remains after GD exits.
 
 ## 5. In-game capture
+
+### Async start/cancel/overlap checks
+
+Enable **Debug Timing** for the first two checks. The new `Start request` row is the
+game-thread block; `startup total` is now request-to-recording and includes the
+background helper launch.
+
+* Start a recording and confirm the game stays responsive while "Starting
+  recording..." is shown, then "Recording started." appears. The Geode log must
+  show `Start request: N ms on the main thread` with `N` well under 50 ms, both
+  for the first (cold helper) take and a warm take.
+* Press the stop keybind immediately after starting, before "Recording started."
+  appears. Confirm "Recording cancelled; footage discarded.", no MP4/status/log
+  artifact, no `vaapi-recorder-helper` process, and that Idle is reached without
+  waiting for a helper timeout. Repeat while the log shows the helper has spawned
+  but before the handshake completes.
+* Stop a take and immediately start another. Confirm the start is refused with
+  "Recording is still finalizing the previous take." (or queued, if the UI
+  changes) and that only one helper/port pair is ever active. After the saved-file
+  notice, start again and confirm the new take works and gets `_2.mp4`.
+* Spam the keybind and the **REC** button during Starting, Recording, and
+  Finalizing. Confirm there is never a second helper process, a second session
+  log line, or an output file from an overlapping session.
+* Change **Output FPS**, **Extra Seconds After Level End**, **Force High TPS**, or
+  **Hide Preview** during a take. Confirm the current take keeps its startup
+  values and the next take uses the new ones.
+* Set the output directory (and optionally the helper path) to a directory
+  containing spaces and `&`. Record and confirm the helper receives the exact
+  path, the file is written there, and no shell error appears in the helper log.
+* Quit GD while Starting and again while Recording. Confirm the helper exits and
+  no `/dev/shm/vaapi-recorder-*`, MP4, or status artifact from the aborted take
+  remains.
+
+### Recording behavior
 
 * Open a level's info screen and click **REC**; confirm it plays the level and `Recording started` appears in the Geode log without pressing the shortcut.
 * In a level, press `Ctrl+Shift+R`; confirm the player restarts at the beginning and recording starts. Press it again and confirm a "Stopping recording; finalizing AV1 video..." notice followed by the saved-file notice.

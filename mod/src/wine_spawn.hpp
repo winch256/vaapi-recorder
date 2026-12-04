@@ -30,7 +30,9 @@ struct LaunchInfo {
 };
 
 /// Launches the native Linux helper from the Windows mod through Wine's
-/// `start /unix`. The helper path and all arguments must be space-free.
+/// `start /unix`. A generated /tmp bootstrap script carries all arguments so
+/// paths with spaces and shell metacharacters work; the command line itself
+/// stays space-free.
 bool spawnHelper(LaunchInfo const& info, std::string& error);
 
 } // namespace vaapi_recorder

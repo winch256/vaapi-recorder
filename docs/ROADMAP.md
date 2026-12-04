@@ -1,6 +1,7 @@
 # VAAPI Recorder — Ordered Roadmap
 
-Status: **Phase 1 complete**, based on v0.9.1 / protocol v9.
+Status: **Phase 2 implemented; in-game verification pending**, based on v0.9.1 /
+protocol v9.
 
 This is the execution plan for hardening and improving the recorder. It supersedes
 the informal "next steps" list in `ARCHITECTURE.md` and `DESIGN.md`; keep those as
@@ -153,6 +154,45 @@ post-handshake waits) rather than improving an existing latency row.
 **Goal:** never block the game thread on helper startup, and never allow two
 sessions to overlap ambiguously.
 
+### Result (2026-12-03)
+
+`Recorder` now exposes `RecorderState` (`Idle`, `Starting`, `Recording`,
+`Finalizing`, `Aborting`) and one owned lifecycle `std::jthread`. The game thread
+only validates `PlayLayer`, snapshots settings, starts the audio tap, allocates
+the frame ring, and creates the FBO/projection delegate. Spawn, both connect
+loops, and the v9 handshake run on the lifecycle worker; capture and auto-stop
+gate on `Recording`, so no frame is produced before the helper ack.
+
+`startRecording()` returns immediately with "Starting recording..." and the
+started callback shows the success notice. Start failures surface through the
+existing error notification. `isBusy()` rejects a second start in every non-idle
+state, including `Finalizing`, so the fixed port pair and output path are never
+reused while a session is unwinding.
+
+`stop()`, `cancel()`, and start failure converge on one main-thread teardown.
+`Finalizing`, `Aborting`, or a failed `Starting` returns to `Idle` only after the
+frame queue, DSP, FBO, projection delegate, sockets, and owned workers are done. `cancel()` during
+`Starting` marks the session cancelled, interrupts both connect retry loops,
+aborts the handshake if it won the race, and publishes no take. The destructor
+signals abort, stops the queue, requests lifecycle stop, and joins.
+
+Per-frame `getSettingValue` calls are gone: `fps`, `endscreen-seconds`,
+`auto-stop-mode`, `force-tps`, and `hide-preview` are copied into
+`RecorderSettings` when the session is created. Helper launch now writes a
+per-session `Z:\tmp` bootstrap script with single-quoted arguments and runs
+`/bin/sh` through the existing `start /unix`; paths with spaces and shell
+metacharacters pass through intact (verified with a fake helper in the Bottles
+Wine sandbox).
+
+Against the Phase 0 rows, this removes the `video connect` (54.47-58.53 ms),
+`spawn` (12.75-22.74 ms), and `audio connect` (2.47-6.81 ms) stages from the game
+thread. What remains is the baseline `audio` (1.33 ms) plus `setup` (16.72 ms)
+work and the lifecycle handoff, about 18 ms on the worst `startup total` row
+(104.82 ms, queue 1 / audio on). The new `Start request` timing line records the
+actual main-thread block. The mod builds cleanly; the in-game timing and
+start/cancel/overlap matrix still needs a GD session before the acceptance rows
+below can be signed off.
+
 ### Current defects this removes
 
 - `Recorder::start()` calls `spawnHelper` plus two blocking `connectLoopback`
@@ -165,27 +205,27 @@ sessions to overlap ambiguously.
 
 ### Tasks
 
-- [ ] Add an explicit `RecorderState`:
+- [x] Add an explicit `RecorderState`:
       `Idle -> Starting -> Recording -> Finalizing -> Idle`, plus `Aborting`.
-- [ ] Replace detached workers with owned `std::jthread` handles (or a
+- [x] Replace detached workers with owned `std::jthread` handles (or a
       `Recorder::Session` object with `join()`); join on stop/abort/destructor.
-- [ ] Split `start()` into:
+- [x] Split `start()` into:
       - main-thread preparation: validate `PlayLayer`, snapshot settings, start
         `AudioCapture`, create FBO/projection delegate;
       - background preparation: spawn helper, connect video/audio, handshake, ack.
       Capture is gated on `Recording`, so no frames are produced before the helper
       is ready.
-- [ ] `startRecording()` becomes non-blocking: it requests a start, shows
+- [x] `startRecording()` becomes non-blocking: it requests a start, shows
       "Starting recording..." and transitions on the worker result. Notify on
       failure with the helper's message.
-- [ ] Prevent overlap: expose `isBusy()`; reject or queue exactly one pending start
+- [x] Prevent overlap: expose `isBusy()`; reject or queue exactly one pending start
       while `Finalizing`; never reuse a session's port/output before it is idle.
-- [ ] Replace per-frame `getSettingValue` calls with a cached
+- [x] Replace per-frame `getSettingValue` calls with a cached
       `SessionConfig` snapshot; keep auto-stop fields in the same snapshot.
-- [ ] Minimal spawn hardening now (full transport work in Phase 4): quote arguments
+- [x] Minimal spawn hardening now (full transport work in Phase 4): quote arguments
       or write a bootstrap file so paths with spaces and shell metacharacters work;
       keep `start /unix` until Phase 4 validates a replacement.
-- [ ] Make `cancel()` and `stop()` race-free against the start worker; define what
+- [x] Make `cancel()` and `stop()` race-free against the start worker; define what
       happens if the user aborts while `Starting`.
 
 ### Acceptance
@@ -195,6 +235,9 @@ sessions to overlap ambiguously.
 - Starting while finalizing is refused or queued, never silently overlapping.
 - Settings changes are picked up on the next session only.
 - No leaked threads/sockets; destructor joins cleanly.
+
+Implementation is complete; the acceptance rows are verified by the in-game
+checks in `docs/TESTING.md` section 5.
 
 ## Phase 3 — PBO async readback
 

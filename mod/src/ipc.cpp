@@ -52,11 +52,17 @@ bool recvAll(SocketHandle socket, uint8_t* data, size_t length) {
     return true;
 }
 
-SocketHandle connectLoopback(uint16_t port, std::string& error) {
+SocketHandle connectLoopback(uint16_t port, std::string& error,
+                             std::atomic<bool> const* canceled) {
     // The helper opens its audio listener only after the video handshake, so
     // allow enough time for the TCP connect to succeed without blocking FMOD.
     constexpr int kAttempts = 400;
     for (int attempt = 0; attempt < kAttempts; ++attempt) {
+        if (canceled && canceled->load(std::memory_order_acquire)) {
+            error = "recording start was cancelled";
+            return INVALID_SOCKET;
+        }
+
         SocketHandle socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (socket == INVALID_SOCKET) {
             error = "socket failed: " + std::to_string(WSAGetLastError());
@@ -99,13 +105,19 @@ void IpcClient::close() {
     }
 }
 
-bool IpcClient::connect(StreamSettings const& settings, std::string& error) {
+bool IpcClient::connect(StreamSettings const& settings, std::string& error,
+                        std::atomic<bool> const* canceled) {
     if (!ensureWinsock(error)) return false;
     close();
     m_outputPath.clear();
 
-    m_socket = connectLoopback(settings.port, error);
+    m_socket = connectLoopback(settings.port, error, canceled);
     if (m_socket == INVALID_SOCKET) return false;
+    if (canceled && canceled->load(std::memory_order_acquire)) {
+        error = "recording start was cancelled";
+        close();
+        return false;
+    }
 
     int noDelay = 1;
     ::setsockopt(m_socket, IPPROTO_TCP, TCP_NODELAY,
@@ -297,12 +309,18 @@ void AudioIpcClient::close() {
 }
 
 bool AudioIpcClient::connect(uint16_t port, uint64_t token, uint32_t sampleRate,
-                             uint32_t channels, std::string& error) {
+                             uint32_t channels, std::string& error,
+                             std::atomic<bool> const* canceled) {
     if (!ensureWinsock(error)) return false;
     close();
 
-    m_socket = connectLoopback(port, error);
+    m_socket = connectLoopback(port, error, canceled);
     if (m_socket == INVALID_SOCKET) return false;
+    if (canceled && canceled->load(std::memory_order_acquire)) {
+        error = "recording start was cancelled";
+        close();
+        return false;
+    }
 
     int noDelay = 1;
     ::setsockopt(m_socket, IPPROTO_TCP, TCP_NODELAY,

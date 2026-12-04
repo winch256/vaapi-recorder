@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -40,7 +41,8 @@ class IpcClient {
 public:
     ~IpcClient();
 
-    bool connect(StreamSettings const& settings, std::string& error);
+    bool connect(StreamSettings const& settings, std::string& error,
+                 std::atomic<bool> const* canceled = nullptr);
     bool sendFrame(uint8_t const* data, size_t size, uint32_t index, std::string& error);
     /// Discards frames already sent, keeps the session open, and reads the new output ack.
     /// `generation` must match the reset sent on the audio stream.
@@ -70,7 +72,8 @@ public:
     ~AudioIpcClient();
 
     bool connect(uint16_t port, uint64_t token, uint32_t sampleRate,
-                 uint32_t channels, std::string& error);
+                 uint32_t channels, std::string& error,
+                 std::atomic<bool> const* canceled = nullptr);
     bool sendPcm(uint8_t const* data, size_t size, uint32_t generation,
                  uint64_t sampleIndex, std::string& error);
     bool reset(uint32_t generation, std::string& error);
