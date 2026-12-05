@@ -1,8 +1,9 @@
 # In-Game Playtest Automation Plan
 
-Status: **Stage 1 implemented** (job reader, embedded auto level, in-game
-harness, `report.json`, host runner/verifier, compile-time gating). Stages 2-4
-remain proposed for the v0.9.1 / protocol v8 tree.
+Status: **Stage 3 implemented** (settings/timing/soak matrix and error paths).
+The in-game harness, host runner/verifier, compile-time gating, lifecycle cases,
+and the Stage 3 settings matrix are in place; Stage 4 remains proposed for the
+v0.9.1 / protocol v8 tree.
 
 This document defines a narrow, deterministic way to let an AI agent (or CI)
 exercise the recorder in a real Geometry Dash session without a human at the
@@ -147,11 +148,27 @@ Supported actions:
 | `complete` | Wait for `levelComplete` and auto-stop |
 
 End modes: `stopAfterFrames`, `stopAfterSeconds`, `onLevelComplete`, `onDeath`
-(with `deaths` and trailing `delayFrames`), `quit`, and `abort`. The death path
-detects real deaths through `PlayerObject::playerDestroyed`, because
+(with `deaths` and trailing `delayFrames`), `quit`, `abort`, and `recorderStop`
+(leave the stop to the recorder's own auto-stop path). The death path detects
+real deaths through `PlayerObject::playerDestroyed`, because
 `PlayLayer::destroyPlayer` also fires for non-fatal collisions. `restart`
 intentionally leaves the death flag clear so the reset is captured rather than
 discarded.
+
+A top-level `soak` block turns a case into repeated start/stop cycles:
+
+```json
+"soak": { "cycles": 10, "frames": 30 }
+```
+
+Each cycle records `frames` captured frames, stops with reason `soakCycle`,
+resets the level, waits for the recorder to go idle, and starts a new take.
+Outputs get the helper's normal `_2`, `_3`, … suffix and are listed in
+`report.outputs`; the last file is also `report.outputPath`.
+
+`end.musicStopAfterSeconds` is a test hook for `recorderStop`: after level
+completion it stops the background music channel that many seconds later, so
+the real music-end auto-stop branch runs without waiting for a full song.
 
 A job can also use the existing keybind handler instead of a synthetic action if
 the goal is to test the real `Ctrl+Shift+R` path. The functional callback and the
@@ -209,10 +226,12 @@ Suggested job fields:
 | `level.builtinId` / `level.localName` / `level.levelString` | Level selector |
 | `record` | Recorder overrides; omitted values come from a documented default snapshot |
 | `actions` | Timed in-game actions |
-| `end.mode` | `stopAfterFrames`, `stopAfterSeconds`, `onLevelComplete`, `onDeath`, `quit`, `abort` |
+| `end.mode` | `stopAfterFrames`, `stopAfterSeconds`, `onLevelComplete`, `onDeath`, `quit`, `abort`, `recorderStop` |
 | `end.frames` / `end.seconds` | Stop threshold for the fixed-delay modes |
+| `end.musicStopAfterSeconds` | `recorderStop` only: stop background music this long after level completion |
 | `end.deaths` | Number of real deaths to wait for in `onDeath` mode |
 | `end.delayFrames` | Frames to keep recording after the last respawn in `onDeath` mode |
+| `soak.cycles` / `soak.frames` | Repeat the case N times, stopping each take after `frames` frames |
 | `timeoutSeconds` | Harness-side safety timeout |
 | `expect` | Optional high-level expectation for the runner (e.g. `success`, `noArtifacts`) |
 
@@ -243,15 +262,18 @@ Write `report.json` next to the job (or in a result directory) with at least:
   "reason": "stopAfterFrames",
   "outputPath": "/home/wing/.var/app/com.usebottles.bottles/data/bottles/bottles/Geometry-Dash/drive_c/vaapi-recorder-renders/VAAPI_Auto_1234567.mp4",
   "helperLog": "/home/wing/.var/app/com.usebottles.bottles/data/bottles/bottles/Geometry-Dash/drive_c/vaapi-recorder-renders/VAAPI_Auto_1234567.mp4.helper.log",
+  "outputs": [
+    "/home/wing/.var/app/com.usebottles.bottles/data/bottles/bottles/Geometry-Dash/drive_c/vaapi-recorder-renders/VAAPI_Auto_1234567.mp4"
+  ],
   "discards": 1,
   "completedLevel": false,
   "error": ""
 }
 ```
 
-`outcome` is one of `completed`, `stopped`, `quit`, `aborted`, or `error`;
-`reason` names the end mode or stop path that fired. `helperLog` points at the
-helper session sidecar described below.
+`outcome` is one of `completed`, `stopped`, `quit`, `aborted`, `error`,
+`failed`, or `timeout`; `reason` names the end mode or stop path that fired.
+`helperLog` points at the helper session sidecar described below.
 
 The existing Geode log remains the source of detailed counters. Add stable
 markers so the runner can wait without sleeping:
@@ -259,12 +281,15 @@ markers so the runner can wait without sleeping:
 ```text
 PLAYTEST ready job=<id>
 PLAYTEST level_loaded name=<name> id=<id>
-PLAYTEST recording_started path=<path>
+PLAYTEST recording_started path=<path> cycle=<n>
 PLAYTEST action=<name> frame=<n>
 PLAYTEST death frame=<n>
 PLAYTEST respawn frame=<n> stopFrame=<n> discards=<n>
 PLAYTEST level_complete frame=<n> stopFrame=<n>
+PLAYTEST music_stop_scheduled frame=<n>
+PLAYTEST music_stopped frame=<n>
 PLAYTEST stopping reason=<reason>
+PLAYTEST soak_cycle_done cycle=<n> path=<path>
 PLAYTEST result ok=<bool> outcome=<outcome> output=<path>
 ```
 
@@ -276,15 +301,17 @@ stats and saves are disposable.
 
 | Variant | Design | Used for |
 |---|---|---|
-| `auto_flat` | Flat corridor, no obstacles, end portal, 10–15 s, silent or short song | Basic success, audio on/off, FPS/settings, suffix, soak |
+| `auto_flat` | Flat corridor, no obstacles, end portal, 10–15 s, silent or short song | Basic success, audio on/off, FPS/settings, suffix, soak, fixed/music auto-stop |
 | `auto_death` | `auto_flat` with one unavoidable spike near the start, then the normal respawn | Death/respawn discard, multiple discards |
-| `auto_music` | Short level, music continues after completion | `Delay + music end` auto-stop |
 | `auto_heavy` | Auto-completable but visually heavy (many objects/particles) | Queue depth, duplicated frames, backpressure |
 | `auto_shader` | Auto level with a shader/effect section | Orientation and golden-frame visual regression |
 
 `auto_death` is currently generated from the `auto_flat` string by inserting the
 spike object `1,8,2,300,3,15;` after the first object, so it respawns repeatedly
-until the harness stops.
+until the harness stops. `auto_music` is not needed yet: the music-end case uses
+`auto_flat` plus the deterministic `end.musicStopAfterSeconds` hook, which
+exercises the same recorder branch. `auto_heavy` and `auto_shader` remain future
+work; the queue-depth cases currently use `auto_flat`.
 
 Notes:
 
@@ -344,6 +371,32 @@ Stage 2 cases:
 * `existing-suffix` — `auto_flat` with a pre-existing output; writes `_2.mp4`
   and leaves the original untouched.
 
+Stage 3 cases:
+
+* `flat-30fps` / `flat-120fps` — same level and settings at 30/120 FPS; duration
+  and frame counts stay consistent.
+* `force-tps-on` / `force-tps-off` — forced-TPS on/off; simulation timings and
+  captured frame counts stay consistent.
+* `queue-depth-1` / `queue-depth-8` — minimum and maximum frame queue depth; no
+  crash, sane dropped/duplicated counters.
+* `complete-fixed` — finalize with the fixed end-of-level delay path.
+* `complete-music` — finalize through the real music-end auto-stop branch
+  (`musicStopAfterSeconds`).
+* `start-stop-soak` — 10 start/stop cycles, each 30 frames; `_2`…`_10` suffix
+  sequence, no port conflicts, leaks, or orphan helpers.
+* `bad-helper-path` — invalid helper path; `outcome: error`, no artifacts.
+* `busy-port` — IPC port already bound; `outcome: error`, error status file, no
+  final MP4.
+* `bad-device` — invalid VAAPI node; `outcome: error`/`failed`, status and
+  ffmpeg log present, no partial MP4.
+* `kill-mid-recording` — kill the game process after recording starts; the
+  helper sees the closed socket, logs `outcome=stream error`, writes no
+  artifacts, and exits without an orphan.
+
+The crash test targets the actual game process rather than the Bottles/Flatpak
+wrapper, because killing a wrapper tears down the whole sandbox (including the
+helper) and hides the helper's own cleanup path.
+
 `VAAPI_PLAYTEST` defaults to `OFF`. A normal build excludes
 `src/playtest.cpp`; the binary does not contain the harness markers. Use
 `--build --install` before a playtest run, then rebuild normally to return the
@@ -372,11 +425,16 @@ test bottle/instance. It must not delete unrelated recordings.
 ### Verification checks
 
 Each case carries a `_verify` block that tells the runner what to expect. It
-supports `outcome`, `audio`, `fps`, `artifacts` (`present`/`absent`),
-`requireCompletedLevel`, `requireStatus`, `discards`, `minDiscards`, `reason`,
-`minDurationSeconds`, `maxDurationSeconds`, `logMarkers`, `forbidLogMarkers`,
-`helperDiscardLogs`, `forbidHelperDiscardLog`, `existingOutput`, and
-`requireHelperLog` (default `true`).
+supports `outcome` (string or list), `audio`, `fps`, `artifacts`
+(`present`/`absent`/`error`), `report` (`present`/`absent`), `errorContains`,
+`requireCompletedLevel`, `requireStatus`, `requireRecordingStart`,
+`requireFrameHandoff`, `requireHelperLog`, `requireHelperFinished`,
+`requireHelperAbort`, `discards`, `minDiscards`, `reason`,
+`minDurationSeconds`, `maxDurationSeconds`, `soakCycles`, `forceTps`,
+`queueDepth`, `fixedDelaySeconds`, `logMarkers`, `forbidLogMarkers`,
+`logMarkerCounts`, `omitLogMarkers`, `helperLogMarkers`,
+`forbidHelperLogMarkers`, `helperDiscardLogs`, `forbidHelperDiscardLog`,
+`existingOutput`, `emptyOutputPath`, and `requireFfmpegLog`.
 
 Common checks for every case:
 
@@ -405,12 +463,16 @@ Case-specific checks:
   records the abort/cancel and `report.outcome` is `quit`/`aborted`.
 * **Auto-stop fixed delay:** stop timestamp is within tolerance of
   `level end + endscreen-seconds`.
-* **Auto-stop music-end:** log shows the waiting line and the stop after the
-  music channel ends.
+* **Auto-stop music-end:** log shows the waiting line, the deterministic music
+  stop, and the stop after the music channel ends.
 * **Settings:** the `Recording started` line and helper status/ffmpeg log reflect
   the requested values.
-* **Kill/crash:** helper exits within its idle timeout; no orphan; no `/dev/shm`
-  leftovers.
+* **Error paths:** bad helper/port/device runs report an `error` (or accepted
+  `failed`) outcome with no crash, no final MP4, and error status only where the
+  helper reached the encoder.
+* **Kill/crash:** the killed game leaves no report or final artifacts; the
+  helper notices the closed socket, logs `outcome=stream error`, and exits
+  without an orphan.
 * **Start/stop soak:** N consecutive recordings produce `_2`, `_3`, ... without
   port conflicts, leaks, or overlap.
 
@@ -441,20 +503,20 @@ empty and the helper writes no sidecar. The harness records the path in
 | `flat-120fps` | `auto_flat` | complete, 120 FPS | frame count/duration |
 | `force-tps-on` | `auto_flat` | complete, force-TPS | duration/counters |
 | `force-tps-off` | `auto_flat` | complete, no force-TPS | duration/counters |
-| `queue-depth-1` | `auto_heavy` | complete | no crash, duplicated/dropped counters sane |
-| `queue-depth-8` | `auto_heavy` | complete | same |
+| `queue-depth-1` | `auto_flat` | complete, queue depth 1 | no crash, frame counters sane |
+| `queue-depth-8` | `auto_flat` | complete, queue depth 8 | same |
 | `death-discard` | `auto_death` | stop after respawn | discard line, final MP4, no partial |
 | `multi-discard` | `auto_death` | stop after several respawns | multiple discard lines, one surviving attempt |
 | `manual-restart` | `auto_flat` | restart mid-recording | recording continues, no discard |
 | `quit-abort` | `auto_flat` | quit while recording | no artifacts |
 | `abort-mid-recording` | `auto_flat` | abort end mode | no artifacts, helper abort log |
 | `complete-fixed` | `auto_flat` | complete, fixed delay | stop timing |
-| `complete-music` | `auto_music` | complete, music-end | waiting line, stop after music |
+| `complete-music` | `auto_flat` | complete, music-end | waiting line, music stop, stop after music |
 | `existing-suffix` | `auto_flat` | run twice | `_2.mp4`, original hash unchanged |
 | `bad-helper-path` | `auto_flat` | invalid helper path | error, no crash, no MP4 |
 | `busy-port` | `auto_flat` | occupy IPC port | error, no crash |
 | `bad-device` | `auto_flat` | invalid VAAPI node | error, log path, no partial |
-| `kill-mid-recording` | `auto_flat` | kill GD | helper cleanup, no shm leftovers |
+| `kill-mid-recording` | `auto_flat` | kill game process | helper finalizes with stream error, no artifacts/orphans |
 | `start-stop-soak` | `auto_flat` | 10 start/stop cycles | suffix sequence, no leaks/orphans |
 
 ## What remains manual
@@ -485,11 +547,16 @@ black-frame regressions, but not subjective quality.
 * Add the discard, abort, suffix, and cleanup assertions.
 * Add the helper session log.
 
-### Stage 3 — Settings, timing, and soak
+### Stage 3 — Settings, timing, and soak (implemented)
 
-* Add the FPS/queue-depth/force-TPS/auto-stop matrix.
-* Add timing thresholds and repeated start/stop soak.
-* Add error-path cases (bad path, busy port, bad device, helper kill).
+* Added the FPS/queue-depth/force-TPS/auto-stop matrix.
+* Added fixed-delay and music-end timing assertions.
+* Added the repeated start/stop soak (`soak` block, `report.outputs`, suffix
+  sequence).
+* Added error-path cases: bad helper path, busy port, bad device, and
+  game-process kill.
+* Added the deterministic music-stop hook so the music-end branch does not wait
+  for a full song.
 
 ### Stage 4 — Visual and UI structure
 
@@ -530,4 +597,18 @@ black-frame regressions, but not subjective quality.
 * **Helper logging:** opt-in `--log PATH` sidecar threaded through
   `RecorderSettings.sessionLog`; empty for normal installs.
 * **Artifact modes:** `_verify.artifacts` selects `present` (MP4+status+ffmpeg
-  log required) or `absent` (none allowed, helper log still checked).
+  log required) or `absent` (none allowed, helper log still checked). `error`
+  allows a helper error status/log but no final MP4.
+* **Soak:** a top-level `soak` block drives N takes in one game session; each
+  take stops by captured frame count, then the level resets and the next take
+  waits for the recorder to be idle. The helper's existing `uniquePath` suffix
+  supplies `_2`, `_3`, … outputs.
+* **Music-end hook:** `end.musicStopAfterSeconds` stops the background music
+  channel after level completion; this exercises the real music-end auto-stop
+  without a custom `auto_music` level.
+* **Error outcomes:** start/connect failures report `error`; encoder failures
+  after a successful start report `failed`; the bad-device case accepts either
+  because the failure can surface on connect or on the first frame handoff.
+* **Crash target:** kill tests SIGKILL the actual game process, not the
+  Bottles/Flatpak wrapper. Killing the wrapper removes the whole sandbox and
+  prevents the helper from exercising its socket-EOF cleanup path.

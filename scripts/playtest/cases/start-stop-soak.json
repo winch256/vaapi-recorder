@@ -1,0 +1,39 @@
+{
+  "id": "start-stop-soak",
+  "level": { "embedded": "auto_flat" },
+  "record": {
+    "audio": true,
+    "fps": 60,
+    "quality": 20,
+    "asyncDepth": 4,
+    "bDepth": 1,
+    "gop": 120,
+    "queueDepth": 3,
+    "forceTps": true,
+    "tiles": "0x0",
+    "endscreenSeconds": 1.0,
+    "autoStopOnMusic": false
+  },
+  "soak": { "cycles": 10, "frames": 30 },
+  "actions": [],
+  "end": { "mode": "onLevelComplete" },
+  "timeoutSeconds": 240,
+  "expect": "success",
+  "_verify": {
+    "outcome": "completed",
+    "reason": "soakComplete",
+    "audio": true,
+    "fps": 60,
+    "requireCompletedLevel": false,
+    "requireStatus": true,
+    "discards": 0,
+    "soakCycles": 10,
+    "minDurationSeconds": 0.2,
+    "maxDurationSeconds": 2.0,
+    "logMarkers": ["PLAYTEST stopping reason=soakCycle"],
+    "logMarkerCounts": {
+      "PLAYTEST recording_started": 10,
+      "PLAYTEST soak_cycle_done": 9
+    }
+  }
+}

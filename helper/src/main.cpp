@@ -48,6 +48,10 @@ void installSignalHandlers() {
     action.sa_flags = 0;
     ::sigaction(SIGTERM, &action, nullptr);
     ::sigaction(SIGINT, &action, nullptr);
+    // The Wine session that launched the helper can deliver a hangup when the
+    // game dies. Treat it like a normal cancel so buffered sessions are
+    // cleaned up instead of leaving crash debris behind.
+    ::sigaction(SIGHUP, &action, nullptr);
 }
 
 int64_t nowMs() {

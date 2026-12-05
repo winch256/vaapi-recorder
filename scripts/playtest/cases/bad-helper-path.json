@@ -1,0 +1,39 @@
+{
+  "id": "bad-helper-path",
+  "level": { "embedded": "auto_flat" },
+  "record": {
+    "audio": false,
+    "fps": 60,
+    "quality": 20,
+    "asyncDepth": 4,
+    "bDepth": 1,
+    "gop": 120,
+    "queueDepth": 3,
+    "forceTps": true,
+    "tiles": "0x0",
+    "helperPath": "/nonexistent/vaapi-recorder-helper",
+    "endscreenSeconds": 1.0,
+    "autoStopOnMusic": false
+  },
+  "actions": [],
+  "end": { "mode": "onLevelComplete" },
+  "timeoutSeconds": 120,
+  "expect": "error",
+  "_verify": {
+    "ok": false,
+    "outcome": "error",
+    "errorContains": ["could not connect to helper"],
+    "audio": false,
+    "fps": 60,
+    "artifacts": "absent",
+    "emptyOutputPath": false,
+    "requireRecordingStart": false,
+    "requireFrameHandoff": false,
+    "requireHelperLog": false,
+    "requireCompletedLevel": false,
+    "requireStatus": false,
+    "discards": 0,
+    "omitLogMarkers": ["PLAYTEST recording_started"],
+    "logMarkers": ["Recorder error:"]
+  }
+}

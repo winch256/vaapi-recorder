@@ -7,6 +7,7 @@
 #include "recording_session.hpp"
 
 #include <Geode/Geode.hpp>
+#include <Geode/binding/FMODAudioEngine.hpp>
 #include <Geode/binding/GJGameLevel.hpp>
 #include <Geode/binding/LevelTools.hpp>
 #include <Geode/binding/LocalLevelManager.hpp>
@@ -46,6 +47,9 @@ enum class EndMode {
     OnDeath,
     Quit,
     Abort,
+    // Leave the stop to the recorder's own auto-stop path (fixed delay or
+    // music end). Used to exercise the real end-of-level logic.
+    RecorderStop,
 };
 
 struct Job {
@@ -61,8 +65,11 @@ struct Job {
     EndMode endMode = EndMode::OnLevelComplete;
     uint64_t endFrames = 0;
     double endSeconds = 0.0;
+    double musicStopAfterSeconds = 0.0;
     uint64_t deathDelayFrames = 30;
     int deathCount = 1;
+    int soakCycles = 0;
+    uint64_t soakFrames = 0;
     double timeoutSeconds = 120.0;
     std::string expect;
 };
@@ -81,9 +88,15 @@ struct State {
     uint64_t nextAction = 0;
     uint64_t completeStopFrame = 0;
     uint64_t deathStopFrame = 0;
+    uint64_t musicStopFrame = 0;
+    bool musicStopped = false;
     bool deathObserved = false;
     int deathsSeen = 0;
     int discards = 0;
+    int soakStartedCycles = 0;
+    bool soakPending = false;
+    std::chrono::steady_clock::time_point soakPendingSince;
+    std::vector<std::string> soakOutputs;
     std::chrono::steady_clock::time_point startedSteady;
 
     Job job;
@@ -151,6 +164,7 @@ std::optional<EndMode> parseEndMode(std::string const& text) {
     if (text == "onDeath") return EndMode::OnDeath;
     if (text == "quit") return EndMode::Quit;
     if (text == "abort") return EndMode::Abort;
+    if (text == "recorderStop") return EndMode::RecorderStop;
     return std::nullopt;
 }
 
@@ -190,6 +204,9 @@ void writeReport() {
         {"tiles", tiles},
     });
 
+    auto outputs = matjson::Value::array();
+    for (auto const& path : g_state.soakOutputs) outputs.push(path);
+
     auto report = matjson::makeObject({
         {"jobId", job.id},
         {"ok", g_state.ok},
@@ -200,6 +217,7 @@ void writeReport() {
         {"outcome", g_state.outcome},
         {"reason", g_state.reason},
         {"outputPath", g_state.outputPath},
+        {"outputs", outputs},
         {"helperLog", g_state.helperLogPath},
         {"discards", static_cast<int64_t>(g_state.discards)},
         {"completedLevel", g_state.completed},
@@ -241,6 +259,14 @@ void requestStop(std::string reason, bool discard = false) {
     g_state.reason = std::move(reason);
     geode::log::info("PLAYTEST stopping reason={}", g_state.reason);
     stopRecordingForPlaytest(discard);
+}
+
+void requestCycleStop() {
+    if (!g_state.active || g_state.stopping) return;
+    g_state.stopping = true;
+    g_state.reason = "soakCycle";
+    geode::log::info("PLAYTEST stopping reason=soakCycle cycle={}", g_state.soakStartedCycles);
+    stopRecordingForPlaytest(false);
 }
 
 void performAction(std::string const& action) {
@@ -300,6 +326,12 @@ void processActions() {
 void evaluateEndCondition() {
     if (!g_state.active || g_state.stopping) return;
     auto const& job = g_state.job;
+    if (job.soakCycles > 0) {
+        if (job.soakFrames > 0 && g_state.capturedFrames >= job.soakFrames) {
+            requestCycleStop();
+        }
+        return;
+    }
     switch (job.endMode) {
         case EndMode::StopAfterFrames:
             if (job.endFrames > 0 && g_state.capturedFrames >= job.endFrames) {
@@ -342,6 +374,22 @@ void evaluateEndCondition() {
                 playLayer->onQuit();
             } else {
                 finish(true, "quit", "quit");
+            }
+            break;
+        case EndMode::RecorderStop:
+            // The game's own end-of-level timer (fixed delay or music end)
+            // calls stopRecording(); onRecordingComplete writes the report.
+            // Optionally end the background music deterministically so the
+            // music-end branch is not gated on the song's real length.
+            if (!g_state.musicStopped && g_state.musicStopFrame > 0 &&
+                g_state.capturedFrames >= g_state.musicStopFrame) {
+                g_state.musicStopped = true;
+                if (auto* engine = FMODAudioEngine::sharedEngine();
+                    engine && engine->m_backgroundMusicChannel) {
+                    engine->m_backgroundMusicChannel->stop();
+                }
+                geode::log::info("PLAYTEST music_stopped frame={}",
+                                 g_state.capturedFrames);
             }
             break;
         default:
@@ -452,10 +500,20 @@ bool parseJob(std::string const& text, Job& job, std::string& error) {
     job.endMode = *mode;
     job.endFrames = static_cast<uint64_t>(std::max<int64_t>(0, jsonInt(end, "frames", 0)));
     job.endSeconds = std::max(0.0, jsonDouble(end, "seconds", 0.0));
+    job.musicStopAfterSeconds = std::max(0.0, jsonDouble(end, "musicStopAfterSeconds", 0.0));
     job.deathDelayFrames = static_cast<uint64_t>(
         std::clamp<int64_t>(jsonInt(end, "delayFrames", 30), 0, 100000));
     job.deathCount = static_cast<int>(
         std::clamp<int64_t>(jsonInt(end, "deaths", 1), 1, 1000));
+    auto soak = jsonObject(root, "soak");
+    job.soakCycles = static_cast<int>(
+        std::clamp<int64_t>(jsonInt(soak, "cycles", 0), 0, 100));
+    job.soakFrames = static_cast<uint64_t>(
+        std::clamp<int64_t>(jsonInt(soak, "frames", 0), 0, 1000000));
+    if (job.soakCycles > 0 && job.soakFrames == 0) {
+        error = "soak.frames must be positive when soak.cycles is set";
+        return false;
+    }
     return true;
 }
 
@@ -591,6 +649,8 @@ void onPlayLayerEntered() {
     g_state.outputPath = g_state.settings.output;
     g_state.helperLogPath = g_state.settings.output + ".helper.log";
     g_state.settings.sessionLog = g_state.helperLogPath;
+    g_state.musicStopFrame = 0;
+    g_state.musicStopped = false;
 
     std::string error;
     if (!startRecordingWithSettings(g_state.settings, error)) {
@@ -610,9 +670,41 @@ void onCapturedFrame() {
 }
 
 void onGameUpdate(float) {
-    if (!g_state.active || !g_state.started || g_state.stopping || g_state.reportWritten) {
+    if (!g_state.active || g_state.reportWritten) return;
+
+    if (g_state.soakPending) {
+        auto const pending = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - g_state.soakPendingSince
+        ).count();
+        // The recorder stays Finalizing until its completion callback returns
+        // to the main thread. Give it a moment before starting the next take.
+        if (pending < 0.2 || Recorder::get().isBusy()) return;
+
+        g_state.soakPending = false;
+        auto* playLayer = PlayLayer::get();
+        if (!playLayer) {
+            failJob("startRecording", "PlayLayer is not ready for the next soak cycle");
+            return;
+        }
+        // Clear the death flag before resetting so the level restart is not
+        // mistaken for a death discard.
+        resetCaptureState();
+        playLayer->resetLevelFromStart();
+        g_state.stopping = false;
+        g_state.started = false;
+        std::string error;
+        if (!startRecordingWithSettings(g_state.settings, error)) {
+            if (error == "recorder is busy") {
+                g_state.soakPending = true;
+                g_state.soakPendingSince = std::chrono::steady_clock::now();
+                return;
+            }
+            failJob("startRecording", error);
+        }
         return;
     }
+
+    if (!g_state.started || g_state.stopping) return;
     if (g_state.job.timeoutSeconds <= 0.0) return;
     auto elapsed = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - g_state.startedSteady
@@ -631,7 +723,9 @@ void onRecordingStarted() {
     g_state.startedSteady = std::chrono::steady_clock::now();
     g_state.capturedFrames = 0;
     g_state.nextAction = 0;
-    geode::log::info("PLAYTEST recording_started path={}", g_state.outputPath);
+    if (g_state.job.soakCycles > 0) ++g_state.soakStartedCycles;
+    geode::log::info("PLAYTEST recording_started path={} cycle={}", g_state.outputPath,
+                     g_state.soakStartedCycles);
 }
 
 void onLevelComplete() {
@@ -641,6 +735,14 @@ void onLevelComplete() {
     auto const extra = static_cast<uint64_t>(
         std::llround(g_state.settings.endscreenSeconds * static_cast<double>(fps)));
     g_state.completeStopFrame = std::max<uint64_t>(g_state.capturedFrames, 1) + extra;
+    if (g_state.job.endMode == EndMode::RecorderStop &&
+        g_state.job.musicStopAfterSeconds > 0.0) {
+        auto const musicFrames = static_cast<uint64_t>(std::llround(
+            g_state.job.musicStopAfterSeconds * static_cast<double>(fps)));
+        g_state.musicStopFrame = g_state.capturedFrames + musicFrames;
+        g_state.musicStopped = false;
+        geode::log::info("PLAYTEST music_stop_scheduled frame={}", g_state.musicStopFrame);
+    }
     geode::log::info("PLAYTEST level_complete frame={} stopFrame={}", g_state.capturedFrames,
                      g_state.completeStopFrame);
 }
@@ -699,6 +801,22 @@ void onRecordingComplete(bool ok, std::string const& message, std::string const&
     }
     if (!ok) {
         finish(false, "failed", g_state.reason.empty() ? "recordingFailed" : g_state.reason, message);
+        return;
+    }
+    if (g_state.job.soakCycles > 0) {
+        if (!path.empty()) g_state.soakOutputs.push_back(path);
+        if (g_state.soakStartedCycles < g_state.job.soakCycles) {
+            geode::log::info("PLAYTEST soak_cycle_done cycle={} path={}",
+                             g_state.soakStartedCycles, path);
+            g_state.soakPending = true;
+            g_state.soakPendingSince = std::chrono::steady_clock::now();
+            g_state.stopping = false;
+            g_state.started = false;
+            g_state.outputPath.clear();
+            return;
+        }
+        if (!g_state.soakOutputs.empty()) g_state.outputPath = g_state.soakOutputs.back();
+        finish(true, "completed", "soakComplete");
         return;
     }
     if (g_state.outcome.empty()) {

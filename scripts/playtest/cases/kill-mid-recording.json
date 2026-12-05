@@ -1,0 +1,40 @@
+{
+  "id": "kill-mid-recording",
+  "level": { "embedded": "auto_flat" },
+  "record": {
+    "audio": true,
+    "fps": 60,
+    "quality": 20,
+    "asyncDepth": 4,
+    "bDepth": 1,
+    "gop": 120,
+    "queueDepth": 3,
+    "forceTps": true,
+    "tiles": "0x0",
+    "endscreenSeconds": 1.0,
+    "autoStopOnMusic": false
+  },
+  "_runner": {
+    "killGdAfterMarker": "PLAYTEST recording_started",
+    "killDelaySeconds": 1.0,
+    "helperExitTimeoutSeconds": 20
+  },
+  "actions": [],
+  "end": { "mode": "onLevelComplete" },
+  "timeoutSeconds": 120,
+  "expect": "noArtifacts",
+  "_verify": {
+    "report": "absent",
+    "audio": true,
+    "fps": 60,
+    "artifacts": "absent",
+    "requireRecordingStart": true,
+    "requireFrameHandoff": false,
+    "requireHelperFinished": true,
+    "requireHelperAbort": false,
+    "requireCompletedLevel": false,
+    "requireStatus": false,
+    "omitLogMarkers": ["PLAYTEST result"],
+    "helperLogMarkers": ["finished frames=", "outcome=stream error"]
+  }
+}

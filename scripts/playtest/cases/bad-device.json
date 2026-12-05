@@ -1,0 +1,37 @@
+{
+  "id": "bad-device",
+  "level": { "embedded": "auto_flat" },
+  "record": {
+    "audio": false,
+    "fps": 60,
+    "quality": 20,
+    "asyncDepth": 4,
+    "bDepth": 1,
+    "gop": 120,
+    "queueDepth": 3,
+    "forceTps": true,
+    "tiles": "0x0",
+    "device": "/dev/dri/vaapi-playtest-missing",
+    "endscreenSeconds": 1.0,
+    "autoStopOnMusic": false
+  },
+  "actions": [],
+  "end": { "mode": "stopAfterSeconds", "seconds": 1.5 },
+  "timeoutSeconds": 120,
+  "expect": "error",
+  "_verify": {
+    "ok": false,
+    "outcome": ["error", "failed"],
+    "audio": false,
+    "fps": 60,
+    "artifacts": "error",
+    "requireFfmpegLog": true,
+    "requireRecordingStart": true,
+    "requireFrameHandoff": false,
+    "requireCompletedLevel": false,
+    "requireStatus": false,
+    "requireHelperFinished": true,
+    "requireHelperAbort": false,
+    "helperLogMarkers": ["outcome=encoder error"]
+  }
+}

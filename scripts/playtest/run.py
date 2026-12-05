@@ -18,6 +18,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -148,6 +149,29 @@ def gd_pids() -> set[int]:
     return find_pids("GeometryDash.exe")
 
 
+# Bottles launches the game through `flatpak`/`bwrap` and `start.exe`, and those
+# wrappers also carry the exe path in their command line. Killing a wrapper
+# tears down the whole sandbox (including the helper), so crash tests target the
+# actual game process instead.
+_GD_WRAPPER_MARKERS = (
+    "bwrap",
+    "flatpak",
+    "/app/bin/bottles",
+    "bottles-cli",
+    "start.exe",
+)
+
+
+def game_pids() -> set[int]:
+    found = set()
+    for pid in gd_pids():
+        cmdline = proc_cmdline(pid).lower()
+        if any(marker in cmdline for marker in _GD_WRAPPER_MARKERS):
+            continue
+        found.add(pid)
+    return found
+
+
 def helper_pids() -> set[int]:
     return find_pids(HELPER_NAME) | find_pids(str(HELPER_BIN))
 
@@ -265,7 +289,8 @@ def load_case(name: str) -> dict:
 
 def prepare_job(case: dict, case_name: str, result_dir: Path) -> dict:
     job = copy.deepcopy(case)
-    job.pop("_verify", None)
+    for key in [key for key in job if key.startswith("_")]:
+        job.pop(key, None)
     job.setdefault("id", case_name)
     job["id"] = f"{job['id']}-{stamp()}"
 
@@ -369,7 +394,10 @@ def newest_geode_log(start: float) -> Path | None:
                 mtime = path.stat().st_mtime
             except OSError:
                 continue
-            if mtime >= start - 10:
+            # Each launch creates a fresh log. A one-second slack absorbs
+            # filesystem timestamp rounding; a looser window would let a
+            # previous case's log (and its markers) masquerade as this run's.
+            if mtime >= start - 1.0:
                 candidates.append((mtime, path))
     except OSError:
         return None
@@ -596,16 +624,32 @@ def verify(
     expected_audio = bool(record.get("audio", True))
     expected_fps = int(record.get("fps", 60))
     expected_outcome = verify_cfg.get("outcome", "completed")
+    expected_outcomes = (
+        list(expected_outcome) if isinstance(expected_outcome, (list, tuple))
+        else [expected_outcome]
+    )
+    expected_ok = bool(verify_cfg.get("ok", True))
     artifact_mode = verify_cfg.get("artifacts", "present")
+    report_mode = verify_cfg.get("report", "present")
 
-    checks.add("report present", report is not None)
+    if report_mode == "present":
+        checks.add("report present", report is not None)
+    elif report_mode == "absent":
+        checks.add("report absent", report is None, str(report.get("outcome") if report else ""))
     if report is not None:
-        checks.add("report ok", report.get("ok") is True, json.dumps(report.get("error", ""))[:200])
+        checks.add("report ok", report.get("ok") is expected_ok,
+                   json.dumps(report.get("error", ""))[:200])
         checks.add(
             "report outcome",
-            report.get("outcome") == expected_outcome,
-            f"expected {expected_outcome}, got {report.get('outcome')}",
+            report.get("outcome") in expected_outcomes,
+            f"expected {expected_outcomes}, got {report.get('outcome')}",
         )
+        errors = report.get("error") or ""
+        error_needles = verify_cfg.get("errorContains", [])
+        if isinstance(error_needles, str):
+            error_needles = [error_needles]
+        for needle in error_needles:
+            checks.add(f"report error contains {needle!r}", needle in errors, errors[:200])
         level = report.get("level") or {}
         expected_source = verify_cfg.get("levelSource", "embedded")
         checks.add(
@@ -630,6 +674,18 @@ def verify(
             int(settings.get("fps", -1)) == expected_fps,
             f"fps={settings.get('fps')}",
         )
+        if "forceTps" in verify_cfg:
+            checks.add(
+                "report forceTps setting",
+                bool(settings.get("forceTps")) is bool(verify_cfg["forceTps"]),
+                f"forceTps={settings.get('forceTps')}",
+            )
+        if "queueDepth" in verify_cfg:
+            checks.add(
+                "report queue depth",
+                int(settings.get("queueDepth", -1)) == int(verify_cfg["queueDepth"]),
+                f"expected {verify_cfg['queueDepth']}, got {settings.get('queueDepth')}",
+            )
         if "discards" in verify_cfg:
             expected_discards = int(verify_cfg["discards"])
             checks.add(
@@ -650,14 +706,46 @@ def verify(
                 report.get("reason") == verify_cfg["reason"],
                 f"expected {verify_cfg['reason']!r}, got {report.get('reason')!r}",
             )
+        if "soakCycles" in verify_cfg:
+            cycles = int(verify_cfg["soakCycles"])
+            outputs = report.get("outputs") or []
+            expected_names = [f"{case_name}.mp4"] + [
+                f"{case_name}_{index}.mp4" for index in range(2, cycles + 1)
+            ]
+            actual_names = [Path(item).name for item in outputs]
+            checks.add(
+                "report soak output count",
+                len(outputs) == cycles,
+                f"expected {cycles}, got {len(outputs)}",
+            )
+            checks.add(
+                "soak suffix sequence",
+                actual_names == expected_names,
+                f"expected {expected_names}, got {actual_names}",
+            )
+            missing = [item for item in outputs if not Path(item).is_file()]
+            checks.add("soak outputs exist", not missing, ", ".join(missing))
 
-    for marker in LOG_MARKERS:
-        checks.add(f"log marker {marker!r}", marker in log_text)
+    omit = set(verify_cfg.get("omitLogMarkers", []))
+    required_markers = [marker for marker in LOG_MARKERS if marker not in omit]
     for marker in verify_cfg.get("logMarkers", []):
+        if marker not in omit and marker not in required_markers:
+            required_markers.append(marker)
+    for marker in required_markers:
         checks.add(f"log marker {marker!r}", marker in log_text)
     for marker in verify_cfg.get("forbidLogMarkers", []):
         checks.add(f"log marker {marker!r} absent", marker not in log_text)
-    checks.add("log has recording start", "Recording started:" in log_text)
+    if "logMarkerCounts" in verify_cfg:
+        for marker, count in verify_cfg["logMarkerCounts"].items():
+            found = log_text.count(marker)
+            checks.add(
+                f"log marker {marker!r} count",
+                found == int(count),
+                f"expected {count}, found {found}",
+            )
+    require_recording_start = bool(verify_cfg.get("requireRecordingStart", True))
+    if require_recording_start:
+        checks.add("log has recording start", "Recording started:" in log_text)
     started_line = next(
         (line for line in log_text.splitlines() if "Recording started:" in line), ""
     )
@@ -674,28 +762,69 @@ def verify(
         f"gop {expected_gop}",
         f"tiles {expected_tiles}",
     ]
-    missing = [item for item in wanted if item not in started_line]
-    checks.add("log recording settings match job", not missing, ", ".join(missing))
-    checks.add(
-        "log audio setting matches job",
-        ("audio disabled" in started_line) != expected_audio,
-        started_line[started_line.find("audio ") :][:40] if "audio " in started_line else "",
-    )
+    if "queueDepth" in verify_cfg:
+        wanted.append(f"frame queue {int(verify_cfg['queueDepth'])}")
+    if started_line:
+        missing = [item for item in wanted if item not in started_line]
+        checks.add("log recording settings match job", not missing, ", ".join(missing))
+        checks.add(
+            "log audio setting matches job",
+            ("audio disabled" in started_line) != expected_audio,
+            started_line[started_line.find("audio ") :][:40] if "audio " in started_line else "",
+        )
+    elif require_recording_start:
+        checks.add("log recording settings match job", False, "no Recording started line")
+    if "fixedDelaySeconds" in verify_cfg:
+        match = re.search(
+            r"PLAYTEST level_complete frame=(\d+) stopFrame=(\d+)", log_text
+        )
+        checks.add("log has level complete timing", match is not None)
+        if match:
+            complete_frame = int(match.group(1))
+            stop_frame = int(match.group(2))
+            expected_frames = float(verify_cfg["fixedDelaySeconds"]) * expected_fps
+            actual_frames = stop_frame - complete_frame
+            tolerance = max(2.0, expected_frames * 0.1)
+            checks.add(
+                "fixed delay timing",
+                abs(actual_frames - expected_frames) <= tolerance,
+                f"expected {expected_frames:.1f} frames, got {actual_frames}",
+            )
     if verify_cfg.get("requireFrameHandoff", artifact_mode == "present"):
         checks.add("log has frame handoff", "Frame handoff: sent " in log_text)
-    checks.add("log has no recorder error", "Recorder error:" not in log_text)
-    checks.add("log has no recorder failure", "Recorder failed:" not in log_text)
+    if expected_ok:
+        checks.add("log has no recorder error", "Recorder error:" not in log_text)
+        checks.add("log has no recorder failure", "Recorder failed:" not in log_text)
     checks.add("job file consumed", job_consumed)
     output = Path(report["outputPath"]) if report and report.get("outputPath") else None
 
     if artifact_mode == "absent":
-        checks.add("report output path empty", output is None, str(output))
+        if verify_cfg.get("emptyOutputPath", True):
+            checks.add("report output path empty", output is None, str(output))
         strays = sorted(
             path.name
             for path in result_dir.iterdir()
             if path.name.endswith((".mp4", ".status.json", ".ffmpeg.log"))
         )
         checks.add("no recording artifacts", not strays, ", ".join(strays))
+    elif artifact_mode == "error":
+        mp4s = sorted(
+            path.name for path in result_dir.iterdir() if path.name.endswith(".mp4")
+        )
+        checks.add("no final mp4", not mp4s, ", ".join(mp4s))
+        statuses = sorted(result_dir.glob("*.status.json"))
+        checks.add("error status present", bool(statuses), ", ".join(p.name for p in statuses))
+        if statuses:
+            status = parse_status(statuses[0])
+            checks.add("error status parses", status is not None)
+            if status is not None:
+                checks.add("error status not ok", status.get("ok") is False,
+                           str(status.get("reason", "")))
+                checks.add("error status has reason", bool(status.get("reason")),
+                           str(status.get("reason", "")))
+        if verify_cfg.get("requireFfmpegLog"):
+            logs = sorted(result_dir.glob("*.ffmpeg.log"))
+            checks.add("error ffmpeg log present", bool(logs), ", ".join(p.name for p in logs))
     else:
         checks.add("output path recorded", output is not None, str(output))
         if output is not None:
@@ -795,7 +924,11 @@ def verify(
                         f"frames={frames}, duration*{expected_fps}={expected_frames:.1f}",
                     )
 
-    helper_log = Path(report["helperLog"]) if report and report.get("helperLog") else None
+    helper_log = None
+    if report and report.get("helperLog"):
+        helper_log = Path(report["helperLog"])
+    elif setup_info.get("outputPath"):
+        helper_log = Path(str(setup_info["outputPath"]) + ".helper.log")
     if verify_cfg.get("requireHelperLog", True):
         checks.add(
             "helper log present",
@@ -804,8 +937,9 @@ def verify(
         )
         if helper_log is not None and helper_log.is_file():
             helper_text = helper_log.read_text(errors="replace")
-            checks.add("helper log finished", "finished frames=" in helper_text)
-            if artifact_mode == "absent":
+            if verify_cfg.get("requireHelperFinished", True):
+                checks.add("helper log finished", "finished frames=" in helper_text)
+            if verify_cfg.get("requireHelperAbort", artifact_mode == "absent"):
                 aborted = (
                     "recording aborted" in helper_text
                     or "outcome=aborted" in helper_text
@@ -814,6 +948,10 @@ def verify(
                     or "session ended: canceled" in helper_text
                 )
                 checks.add("helper log recorded abort", aborted, helper_text[-300:])
+            for marker in verify_cfg.get("helperLogMarkers", []):
+                checks.add(f"helper log marker {marker!r}", marker in helper_text)
+            for marker in verify_cfg.get("forbidHelperLogMarkers", []):
+                checks.add(f"helper log marker {marker!r} absent", marker not in helper_text)
             expected_discard_logs = verify_cfg.get("helperDiscardLogs")
             if expected_discard_logs is not None:
                 found = helper_text.count("discarding attempt after")
@@ -848,7 +986,7 @@ def run_case(case_name: str, args) -> dict:
     result_dir.mkdir(parents=True, exist_ok=True)
 
     log(f"case {case_name}: result dir {result_dir}")
-    setup_info: dict = {}
+    setup_info: dict = {"outputPath": str(result_dir / f"{case_name}.mp4")}
     if case.get("_verify", {}).get("existingOutput"):
         # The helper appends _2, _3, ... when the requested name already
         # exists. Pre-create the requested file with known bytes so the
@@ -857,7 +995,16 @@ def run_case(case_name: str, args) -> dict:
         sentinel.write_bytes(b"existing output sentinel\n")
         setup_info["sentinelPath"] = str(sentinel)
         setup_info["sentinelHash"] = sha256(sentinel)
+    busy_socket: socket.socket | None = None
+    if case.get("_setup", {}).get("busyPort"):
+        # Bind but do not listen: the helper cannot bind the port and the mod
+        # cannot complete a handshake with anything that accepts it.
+        busy_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        busy_socket.bind(("127.0.0.1", 0))
+        setup_info["busyPort"] = busy_socket.getsockname()[1]
     job = prepare_job(case, case_name, result_dir)
+    if "busyPort" in setup_info:
+        job.setdefault("record", {})["ipcPort"] = setup_info["busyPort"]
     write_job(job)
     (result_dir / "job.json").write_text(json.dumps(job, indent=2) + "\n")
 
@@ -873,22 +1020,47 @@ def run_case(case_name: str, args) -> dict:
     started = time.time()
     timeout = float(args.timeout or (int(job.get("timeoutSeconds", 120)) + 90))
 
+    runner_cfg = case.get("_runner", {})
+    kill_marker = runner_cfg.get("killGdAfterMarker")
     try:
         process = launch_gd()
-        report, exited = wait_for_report(process, timeout)
-        job_consumed = not JOB_PATH.exists()
-        if report is None:
-            log("no report.json before timeout/exit")
+        if kill_marker:
+            # Kill only the game after the harness reaches the requested
+            # marker. The helper must notice the closed socket and clean up
+            # by itself; cleanup below is only a safety net.
+            found = wait_for_log_marker(started, kill_marker, min(timeout, 60.0))
+            log(
+                f"kill marker {kill_marker!r}: "
+                + ("found" if found else "not found before timeout")
+            )
+            time.sleep(float(runner_cfg.get("killDelaySeconds", 0.75)))
+            victims = game_pids() - pre_gd
+            terminate_pids(victims, signal.SIGKILL)
+            wait_for_exit(victims, 5.0)
+            wait_for_exit(
+                helper_pids() - pre_helper,
+                float(runner_cfg.get("helperExitTimeoutSeconds", 20.0)),
+            )
+            report = read_json(REPORT_PATH)
+            if report is not None:
+                (result_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         else:
-            (result_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-            # The report is written just before the final log line. Wait for
-            # that line to reach disk so cleanup does not discard it.
-            wait_for_log_marker(started, "PLAYTEST result", 10.0)
-        # Let the helper finalize and exit before inspecting its state.
-        wait_for_exit(helper_pids() - pre_helper, 12.0)
+            report, exited = wait_for_report(process, timeout)
+            if report is None:
+                log("no report.json before timeout/exit")
+            else:
+                (result_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+                # The report is written just before the final log line. Wait for
+                # that line to reach disk so cleanup does not discard it.
+                wait_for_log_marker(started, "PLAYTEST result", 10.0)
+            # Let the helper finalize and exit before inspecting its state.
+            wait_for_exit(helper_pids() - pre_helper, 12.0)
+        job_consumed = not JOB_PATH.exists()
     finally:
         log_text = copy_log(result_dir, started)
         cleanup_info = cleanup(process, pre_gd, pre_helper, pre_shm, result_dir)
+        if busy_socket is not None:
+            busy_socket.close()
         # Re-read the log after the game has fully stopped so trailing lines are
         # included.
         log_text = copy_log(result_dir, started) or log_text
