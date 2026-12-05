@@ -12,6 +12,7 @@ struct LaunchInfo {
     std::string ffmpegPath;
     std::string device;
     std::string output;
+    std::string sessionLog;
     uint16_t port = 0;
     uint16_t audioPort = 0;
     uint64_t token = 0;

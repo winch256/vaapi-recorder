@@ -34,6 +34,9 @@ struct RecorderSettings : StreamSettings {
     std::string helperPath;
     std::string ffmpegPath;
     std::string device;
+    /// Optional helper-side session log. Empty leaves the normal installs
+    /// untouched; the playtest harness points this at the result directory.
+    std::string sessionLog;
     uint32_t queueDepth = 3;
     bool audioEnabled = true;
     bool debugTiming = false;

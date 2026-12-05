@@ -1,0 +1,33 @@
+{
+  "id": "death-discard",
+  "level": { "embedded": "auto_death" },
+  "record": {
+    "audio": true,
+    "fps": 60,
+    "quality": 20,
+    "asyncDepth": 4,
+    "bDepth": 1,
+    "gop": 120,
+    "queueDepth": 3,
+    "forceTps": true,
+    "tiles": "0x0",
+    "endscreenSeconds": 1.0,
+    "autoStopOnMusic": false
+  },
+  "actions": [],
+  "end": { "mode": "onDeath", "deaths": 1, "delayFrames": 30 },
+  "timeoutSeconds": 120,
+  "expect": "success",
+  "_verify": {
+    "outcome": "stopped",
+    "audio": true,
+    "fps": 60,
+    "requireCompletedLevel": false,
+    "requireStatus": true,
+    "discards": 1,
+    "helperDiscardLogs": 1,
+    "minDurationSeconds": 0.2,
+    "maxDurationSeconds": 2.0,
+    "logMarkers": ["PLAYTEST death", "PLAYTEST respawn"]
+  }
+}

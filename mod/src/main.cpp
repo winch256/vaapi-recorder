@@ -10,6 +10,7 @@
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/LevelInfoLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/PlayerObject.hpp>
 #include <Geode/modify/ShaderLayer.hpp>
 #include <Geode/ui/Notification.hpp>
 #include <Geode/utils/general.hpp>
@@ -288,6 +289,7 @@ RecorderSettings buildRecorderSettings(GJGameLevel* level, SessionOverrides cons
     settings.helperPath = overrides.helperPath.value_or(stringSetting("helper-path"));
     settings.ffmpegPath = overrides.ffmpegPath.value_or(stringSetting("ffmpeg-path"));
     settings.device = overrides.device.value_or(stringSetting("vaapi-device"));
+    settings.sessionLog = overrides.sessionLog.value_or("");
 
     std::random_device random;
     settings.token = (static_cast<uint64_t>(random()) << 32) | random();
@@ -555,11 +557,6 @@ class $modify(PlayLayerHook, PlayLayer) {
 #endif
     }
 
-    void destroyPlayer(PlayerObject* player, GameObject* object) {
-        if (Recorder::get().isRecording()) g_diedWhileRecording = true;
-        PlayLayer::destroyPlayer(player, object);
-    }
-
     void loadFromCheckpoint(CheckpointObject* object) {
         if (Recorder::get().isRecording()) g_diedWhileRecording = true;
         PlayLayer::loadFromCheckpoint(object);
@@ -572,6 +569,21 @@ class $modify(PlayLayerHook, PlayLayer) {
         PlayLayer::resetLevel();
         resetCaptureTiming();
         if (shouldDiscard) Recorder::get().discardFrames();
+#ifdef VAAPI_PLAYTEST
+        vaapi_recorder::playtest::onRespawn(shouldDiscard);
+#endif
+    }
+};
+
+class $modify(PlayerDeathHook, PlayerObject) {
+    void playerDestroyed(bool noEffects) {
+        if (Recorder::get().isRecording()) {
+            g_diedWhileRecording = true;
+#ifdef VAAPI_PLAYTEST
+            vaapi_recorder::playtest::onPlayerDeath();
+#endif
+        }
+        PlayerObject::playerDestroyed(noEffects);
     }
 };
 

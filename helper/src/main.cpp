@@ -71,6 +71,7 @@ struct Options {
     uint32_t tileRows = 0;       // -tiles rows; 0 = auto
     uint32_t tileGroups = 1;     // -tile_groups
     std::string output;
+    std::string log;
     std::string ffmpeg = "/usr/bin/ffmpeg";
     std::string device = "/dev/dri/renderD128";
     bool debugTiming = false;
@@ -80,8 +81,32 @@ struct Options {
 
 using SteadyClock = std::chrono::steady_clock;
 
+std::mutex g_logMutex;
+std::ofstream g_logSink;
+
+/// Opens an optional sidecar for every logLine() call. The playtest harness
+/// passes this because Wine hides the helper's stderr; normal installs leave
+/// it empty and keep writing only to stderr.
+void openSessionLog(const std::string& path) {
+    if (path.empty()) return;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto parent = fs::path(path).parent_path();
+    if (!parent.empty()) fs::create_directories(parent, ec);
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    g_logSink.open(path, std::ios::binary | std::ios::trunc);
+    if (!g_logSink) {
+        std::fprintf(stderr, "[vaapi-helper][warn] cannot open session log %s\n", path.c_str());
+    }
+}
+
 void logLine(const char* level, const std::string& message) {
     std::fprintf(stderr, "[vaapi-helper][%s] %s\n", level, message.c_str());
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    if (g_logSink) {
+        g_logSink << "[vaapi-helper][" << level << "] " << message << '\n';
+        g_logSink.flush();
+    }
 }
 
 double elapsedMs(SteadyClock::time_point start) {
@@ -156,6 +181,9 @@ bool parseArgs(int argc, char** argv, Options& out) {
         } else if (key == "--output") {
             if (!next(i)) return false;
             out.output = argv[i];
+        } else if (key == "--log") {
+            if (!next(i)) return false;
+            out.log = argv[i];
         } else if (key == "--ffmpeg") {
             if (!next(i)) return false;
             out.ffmpeg = argv[i];
@@ -177,7 +205,7 @@ bool parseArgs(int argc, char** argv, Options& out) {
                 "--width N --height N --fps N --global-quality N --async-depth N "
                 "--b-depth N --gop N --output PATH [--tiles CxR] [--tile-groups N] "
                 "[--codec N] [--ffmpeg PATH] [--device PATH] [--debug-timing] "
-                "[--watchdog-seconds N]\n"
+                "[--watchdog-seconds N] [--log PATH]\n"
                 "  global-quality: 1-51 CQP value (0 means unset)\n"
                 "  async-depth:    1-64\n"
                 "  b-depth:        1-4\n"
@@ -2024,5 +2052,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "invalid arguments; try --help\n");
         return 2;
     }
+    openSessionLog(opt.log);
     return run(opt);
 }

@@ -68,6 +68,7 @@ bool spawnHelper(LaunchInfo const& info, std::string& error) {
     appendArg(script, "--output", info.output);
     appendArg(script, "--ffmpeg", info.ffmpegPath);
     appendArg(script, "--device", info.device);
+    if (!info.sessionLog.empty()) appendArg(script, "--log", info.sessionLog);
     if (info.debugTiming) script << " --debug-timing";
     script << '\n';
 

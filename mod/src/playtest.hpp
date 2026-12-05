@@ -12,6 +12,8 @@ inline void onPlayLayerEntered() {}
 inline void onCapturedFrame() {}
 inline void onGameUpdate(float) {}
 inline void onLevelComplete() {}
+inline void onPlayerDeath() {}
+inline void onRespawn(bool) {}
 inline void onQuit() {}
 inline void onRecordingStarted() {}
 inline void onRecordingComplete(bool, std::string const&, std::string const&) {}
@@ -27,6 +29,8 @@ void onPlayLayerEntered();
 void onCapturedFrame();
 void onGameUpdate(float dt);
 void onLevelComplete();
+void onPlayerDeath();
+void onRespawn(bool discarded);
 void onQuit();
 void onRecordingStarted();
 void onRecordingComplete(bool ok, std::string const& message, std::string const& path);

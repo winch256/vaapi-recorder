@@ -669,6 +669,7 @@ void Recorder::runSession(std::shared_ptr<Session> session) {
     launch.ffmpegPath = session->settings.ffmpegPath;
     launch.device = session->settings.device;
     launch.output = session->settings.output;
+    launch.sessionLog = session->settings.sessionLog;
     launch.port = session->settings.port;
     launch.audioPort = session->settings.audioPort;
     launch.token = session->settings.token;

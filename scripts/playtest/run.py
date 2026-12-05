@@ -588,6 +588,7 @@ def verify(
     log_text: str,
     cleanup_info: dict,
     job_consumed: bool,
+    setup_info: dict,
 ) -> tuple[bool, list[dict]]:
     checks = Checks()
     verify_cfg = case.get("_verify", {})
@@ -595,6 +596,7 @@ def verify(
     expected_audio = bool(record.get("audio", True))
     expected_fps = int(record.get("fps", 60))
     expected_outcome = verify_cfg.get("outcome", "completed")
+    artifact_mode = verify_cfg.get("artifacts", "present")
 
     checks.add("report present", report is not None)
     if report is not None:
@@ -628,9 +630,33 @@ def verify(
             int(settings.get("fps", -1)) == expected_fps,
             f"fps={settings.get('fps')}",
         )
+        if "discards" in verify_cfg:
+            expected_discards = int(verify_cfg["discards"])
+            checks.add(
+                "report discards",
+                int(report.get("discards", -1)) == expected_discards,
+                f"expected {expected_discards}, got {report.get('discards')}",
+            )
+        if "minDiscards" in verify_cfg:
+            minimum = int(verify_cfg["minDiscards"])
+            checks.add(
+                "report minimum discards",
+                int(report.get("discards", -1)) >= minimum,
+                f"expected >= {minimum}, got {report.get('discards')}",
+            )
+        if "reason" in verify_cfg:
+            checks.add(
+                "report reason",
+                report.get("reason") == verify_cfg["reason"],
+                f"expected {verify_cfg['reason']!r}, got {report.get('reason')!r}",
+            )
 
     for marker in LOG_MARKERS:
         checks.add(f"log marker {marker!r}", marker in log_text)
+    for marker in verify_cfg.get("logMarkers", []):
+        checks.add(f"log marker {marker!r}", marker in log_text)
+    for marker in verify_cfg.get("forbidLogMarkers", []):
+        checks.add(f"log marker {marker!r} absent", marker not in log_text)
     checks.add("log has recording start", "Recording started:" in log_text)
     started_line = next(
         (line for line in log_text.splitlines() if "Recording started:" in line), ""
@@ -655,95 +681,151 @@ def verify(
         ("audio disabled" in started_line) != expected_audio,
         started_line[started_line.find("audio ") :][:40] if "audio " in started_line else "",
     )
-    checks.add("log has frame handoff", "Frame handoff: sent " in log_text)
+    if verify_cfg.get("requireFrameHandoff", artifact_mode == "present"):
+        checks.add("log has frame handoff", "Frame handoff: sent " in log_text)
     checks.add("log has no recorder error", "Recorder error:" not in log_text)
     checks.add("log has no recorder failure", "Recorder failed:" not in log_text)
     checks.add("job file consumed", job_consumed)
-
     output = Path(report["outputPath"]) if report and report.get("outputPath") else None
-    checks.add("output path recorded", output is not None, str(output))
-    if output is not None:
-        checks.add("output file exists", output.is_file(), str(output))
-        checks.add("output is inside result dir", result_dir in output.parents, str(output))
 
-    probe = ffprobe(output) if output and output.is_file() else None
-    checks.add("ffprobe opens output", probe is not None)
-    if probe:
-        video = stream_of(probe, "video")
-        audio = stream_of(probe, "audio")
-        checks.add("video stream present", video is not None)
-        if video:
+    if artifact_mode == "absent":
+        checks.add("report output path empty", output is None, str(output))
+        strays = sorted(
+            path.name
+            for path in result_dir.iterdir()
+            if path.name.endswith((".mp4", ".status.json", ".ffmpeg.log"))
+        )
+        checks.add("no recording artifacts", not strays, ", ".join(strays))
+    else:
+        checks.add("output path recorded", output is not None, str(output))
+        if output is not None:
+            checks.add("output file exists", output.is_file(), str(output))
+            checks.add("output is inside result dir", result_dir in output.parents, str(output))
+        if verify_cfg.get("existingOutput"):
+            sentinel = Path(setup_info.get("sentinelPath", ""))
             checks.add(
-                "video codec av1",
-                video.get("codec_name") == "av1",
-                str(video.get("codec_name")),
+                "original output unchanged",
+                sentinel.is_file() and sha256(sentinel) == setup_info.get("sentinelHash"),
+                str(sentinel),
             )
-            width = int(video.get("width", 0))
-            height = int(video.get("height", 0))
-            checks.add("video dimensions even", width % 2 == 0 and height % 2 == 0,
-                       f"{width}x{height}")
-            if report:
-                settings = report.get("settings") or {}
-                checks.add(
-                    "video dimensions match report",
-                    width == int(settings.get("width", 0))
-                    and height == int(settings.get("height", 0)),
-                    f"{width}x{height} vs {settings.get('width')}x{settings.get('height')}",
-                )
-        if expected_audio:
-            checks.add("audio stream present", audio is not None)
-            if audio:
-                checks.add(
-                    "audio codec flac",
-                    audio.get("codec_name") == "flac",
-                    str(audio.get("codec_name")),
-                )
-        else:
-            checks.add("audio stream absent", audio is None,
-                       str(audio.get("codec_name")) if audio else "")
+            expected_name = f"{case_name}_2.mp4"
+            checks.add(
+                "suffix output name",
+                output is not None and output.name == expected_name,
+                f"expected {expected_name}, got {output.name if output else None}",
+            )
 
-        duration = 0.0
-        try:
-            duration = float(probe.get("format", {}).get("duration", 0.0))
-        except (TypeError, ValueError):
+        probe = ffprobe(output) if output and output.is_file() else None
+        checks.add("ffprobe opens output", probe is not None)
+        if probe:
+            video = stream_of(probe, "video")
+            audio = stream_of(probe, "audio")
+            checks.add("video stream present", video is not None)
+            if video:
+                checks.add(
+                    "video codec av1",
+                    video.get("codec_name") == "av1",
+                    str(video.get("codec_name")),
+                )
+                width = int(video.get("width", 0))
+                height = int(video.get("height", 0))
+                checks.add("video dimensions even", width % 2 == 0 and height % 2 == 0,
+                           f"{width}x{height}")
+                if report:
+                    settings = report.get("settings") or {}
+                    checks.add(
+                        "video dimensions match report",
+                        width == int(settings.get("width", 0))
+                        and height == int(settings.get("height", 0)),
+                        f"{width}x{height} vs {settings.get('width')}x{settings.get('height')}",
+                    )
+            if expected_audio:
+                checks.add("audio stream present", audio is not None)
+                if audio:
+                    checks.add(
+                        "audio codec flac",
+                        audio.get("codec_name") == "flac",
+                        str(audio.get("codec_name")),
+                    )
+            else:
+                checks.add("audio stream absent", audio is None,
+                           str(audio.get("codec_name")) if audio else "")
+
             duration = 0.0
-        if duration <= 0.0 and video:
             try:
-                duration = float(video.get("duration", 0.0))
+                duration = float(probe.get("format", {}).get("duration", 0.0))
             except (TypeError, ValueError):
                 duration = 0.0
+            if duration <= 0.0 and video:
+                try:
+                    duration = float(video.get("duration", 0.0))
+                except (TypeError, ValueError):
+                    duration = 0.0
+            checks.add(
+                "duration in range",
+                duration >= float(verify_cfg.get("minDurationSeconds", 0.5))
+                and duration <= float(verify_cfg.get("maxDurationSeconds", 120.0)),
+                f"{duration:.3f}s",
+            )
+
+            ok, detail = decode_check(output)
+            checks.add("full decode succeeds", ok, detail)
+            ok, detail = middle_frame_stats(output, duration)
+            checks.add("frame is not black", ok, detail)
+            if expected_audio:
+                peak = audio_peak_db(output)
+                checks.add("audio is not silent", peak is not None and peak > -60.0,
+                           f"max_volume={peak} dB" if peak is not None else "no audio stats")
+
+            status_path = Path(str(output) + ".status.json")
+            checks.add("status file exists", status_path.is_file(), str(status_path))
+            if status_path.is_file() and verify_cfg.get("requireStatus", True):
+                status = parse_status(status_path)
+                checks.add("status parses", status is not None)
+                if status is not None:
+                    checks.add("status ok", status.get("ok") is True, str(status.get("reason", "")))
+                    checks.add("status ffmpeg exit 0", status.get("ffmpeg_exit") == 0,
+                               str(status.get("ffmpeg_exit")))
+                    frames = int(status.get("frames", 0))
+                    checks.add("status has frames", frames > 0, str(frames))
+                    expected_frames = duration * expected_fps
+                    checks.add(
+                        "status frames match duration",
+                        expected_frames <= 0 or abs(frames - expected_frames) <= max(5.0, expected_frames * 0.05),
+                        f"frames={frames}, duration*{expected_fps}={expected_frames:.1f}",
+                    )
+
+    helper_log = Path(report["helperLog"]) if report and report.get("helperLog") else None
+    if verify_cfg.get("requireHelperLog", True):
         checks.add(
-            "duration in range",
-            duration >= float(verify_cfg.get("minDurationSeconds", 0.5))
-            and duration <= float(verify_cfg.get("maxDurationSeconds", 120.0)),
-            f"{duration:.3f}s",
+            "helper log present",
+            helper_log is not None and helper_log.is_file(),
+            str(helper_log),
         )
-
-        ok, detail = decode_check(output)
-        checks.add("full decode succeeds", ok, detail)
-        ok, detail = middle_frame_stats(output, duration)
-        checks.add("frame is not black", ok, detail)
-        if expected_audio:
-            peak = audio_peak_db(output)
-            checks.add("audio is not silent", peak is not None and peak > -60.0,
-                       f"max_volume={peak} dB" if peak is not None else "no audio stats")
-
-        status_path = Path(str(output) + ".status.json")
-        checks.add("status file exists", status_path.is_file(), str(status_path))
-        if status_path.is_file() and verify_cfg.get("requireStatus", True):
-            status = parse_status(status_path)
-            checks.add("status parses", status is not None)
-            if status is not None:
-                checks.add("status ok", status.get("ok") is True, str(status.get("reason", "")))
-                checks.add("status ffmpeg exit 0", status.get("ffmpeg_exit") == 0,
-                           str(status.get("ffmpeg_exit")))
-                frames = int(status.get("frames", 0))
-                checks.add("status has frames", frames > 0, str(frames))
-                expected_frames = duration * expected_fps
+        if helper_log is not None and helper_log.is_file():
+            helper_text = helper_log.read_text(errors="replace")
+            checks.add("helper log finished", "finished frames=" in helper_text)
+            if artifact_mode == "absent":
+                aborted = (
+                    "recording aborted" in helper_text
+                    or "outcome=aborted" in helper_text
+                    or "outcome=canceled" in helper_text
+                    or "session ended: aborted" in helper_text
+                    or "session ended: canceled" in helper_text
+                )
+                checks.add("helper log recorded abort", aborted, helper_text[-300:])
+            expected_discard_logs = verify_cfg.get("helperDiscardLogs")
+            if expected_discard_logs is not None:
+                found = helper_text.count("discarding attempt after")
                 checks.add(
-                    "status frames match duration",
-                    expected_frames <= 0 or abs(frames - expected_frames) <= max(5.0, expected_frames * 0.05),
-                    f"frames={frames}, duration*{expected_fps}={expected_frames:.1f}",
+                    "helper log discard count",
+                    found == int(expected_discard_logs),
+                    f"expected {expected_discard_logs}, found {found}",
+                )
+            if verify_cfg.get("forbidHelperDiscardLog"):
+                checks.add(
+                    "helper log has no discard",
+                    "discarding attempt after" not in helper_text,
                 )
 
     checks.add("no leftover helper process", not cleanup_info.get("leftover_helpers"),
@@ -766,6 +848,15 @@ def run_case(case_name: str, args) -> dict:
     result_dir.mkdir(parents=True, exist_ok=True)
 
     log(f"case {case_name}: result dir {result_dir}")
+    setup_info: dict = {}
+    if case.get("_verify", {}).get("existingOutput"):
+        # The helper appends _2, _3, ... when the requested name already
+        # exists. Pre-create the requested file with known bytes so the
+        # verifier can prove it was not overwritten.
+        sentinel = result_dir / f"{case_name}.mp4"
+        sentinel.write_bytes(b"existing output sentinel\n")
+        setup_info["sentinelPath"] = str(sentinel)
+        setup_info["sentinelHash"] = sha256(sentinel)
     job = prepare_job(case, case_name, result_dir)
     write_job(job)
     (result_dir / "job.json").write_text(json.dumps(job, indent=2) + "\n")
@@ -803,7 +894,8 @@ def run_case(case_name: str, args) -> dict:
         log_text = copy_log(result_dir, started) or log_text
 
     ok, checks = verify(
-        case, case_name, report, result_dir, log_text, cleanup_info, job_consumed
+        case, case_name, report, result_dir, log_text, cleanup_info, job_consumed,
+        setup_info,
     )
 
     result = {

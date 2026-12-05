@@ -31,6 +31,7 @@ struct SessionOverrides {
     std::optional<std::string> helperPath;
     std::optional<std::string> ffmpegPath;
     std::optional<std::string> device;
+    std::optional<std::string> sessionLog;
     /// Full Unix path. When set it wins over outputDirectory.
     std::optional<std::string> output;
     std::optional<std::string> outputDirectory;

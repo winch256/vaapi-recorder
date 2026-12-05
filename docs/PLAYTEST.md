@@ -47,7 +47,7 @@ encoder matrix. The missing layer is the in-game mod lifecycle:
 
 * `LevelInfoLayer` REC button → `PlayLayer` start.
 * `Ctrl+Shift+R` reset-and-record / stop.
-* `destroyPlayer` / `loadFromCheckpoint` → `resetLevel` discard.
+* `playerDestroyed` / `loadFromCheckpoint` → `resetLevel` discard.
 * `PlayLayer::onQuit` abort.
 * `levelComplete` + auto-stop modes.
 * Settings that only exist in the mod (queue depth, force-TPS, audio tap).
@@ -139,12 +139,19 @@ Supported actions:
 | `start` | Start recording with the job's settings |
 | `stop` | Stop and finalize normally |
 | `discard` | Request a discard without a real death (test hook only) |
-| `restart` | Built-in reset/restart while recording |
-| `die` | Force the death/respawn path (or rely on a level hazard) |
-| `respawn` | Let the built-in respawn continue the session |
+| `restart` | Built-in `PlayLayer::resetLevel` while recording; not a death, so it does not discard |
+| `die` | Force a real death via `PlayerObject::playerDestroyed` (test hook) |
+| `respawn` | Resume normal play after a `die` (test hook) |
 | `quit` | Built-in `PlayLayer::onQuit` / leave-level path |
 | `wait` | Wait for a game-time duration or captured-frame count |
 | `complete` | Wait for `levelComplete` and auto-stop |
+
+End modes: `stopAfterFrames`, `stopAfterSeconds`, `onLevelComplete`, `onDeath`
+(with `deaths` and trailing `delayFrames`), `quit`, and `abort`. The death path
+detects real deaths through `PlayerObject::playerDestroyed`, because
+`PlayLayer::destroyPlayer` also fires for non-fatal collisions. `restart`
+intentionally leaves the death flag clear so the reset is captured rather than
+discarded.
 
 A job can also use the existing keybind handler instead of a synthetic action if
 the goal is to test the real `Ctrl+Shift+R` path. The functional callback and the
@@ -203,6 +210,9 @@ Suggested job fields:
 | `record` | Recorder overrides; omitted values come from a documented default snapshot |
 | `actions` | Timed in-game actions |
 | `end.mode` | `stopAfterFrames`, `stopAfterSeconds`, `onLevelComplete`, `onDeath`, `quit`, `abort` |
+| `end.frames` / `end.seconds` | Stop threshold for the fixed-delay modes |
+| `end.deaths` | Number of real deaths to wait for in `onDeath` mode |
+| `end.delayFrames` | Frames to keep recording after the last respawn in `onDeath` mode |
 | `timeoutSeconds` | Harness-side safety timeout |
 | `expect` | Optional high-level expectation for the runner (e.g. `success`, `noArtifacts`) |
 
@@ -232,11 +242,16 @@ Write `report.json` next to the job (or in a result directory) with at least:
   "outcome": "completed",
   "reason": "stopAfterFrames",
   "outputPath": "/home/wing/.var/app/com.usebottles.bottles/data/bottles/bottles/Geometry-Dash/drive_c/vaapi-recorder-renders/VAAPI_Auto_1234567.mp4",
+  "helperLog": "/home/wing/.var/app/com.usebottles.bottles/data/bottles/bottles/Geometry-Dash/drive_c/vaapi-recorder-renders/VAAPI_Auto_1234567.mp4.helper.log",
   "discards": 1,
   "completedLevel": false,
   "error": ""
 }
 ```
+
+`outcome` is one of `completed`, `stopped`, `quit`, `aborted`, or `error`;
+`reason` names the end mode or stop path that fired. `helperLog` points at the
+helper session sidecar described below.
 
 The existing Geode log remains the source of detailed counters. Add stable
 markers so the runner can wait without sleeping:
@@ -246,22 +261,30 @@ PLAYTEST ready job=<id>
 PLAYTEST level_loaded name=<name> id=<id>
 PLAYTEST recording_started path=<path>
 PLAYTEST action=<name> frame=<n>
+PLAYTEST death frame=<n>
+PLAYTEST respawn frame=<n> stopFrame=<n> discards=<n>
+PLAYTEST level_complete frame=<n> stopFrame=<n>
 PLAYTEST stopping reason=<reason>
 PLAYTEST result ok=<bool> outcome=<outcome> output=<path>
 ```
 
 ## Auto level design
 
-Create these as **local levels**, not uploaded online levels. Use a dedicated
-test bottle so stats and saves are disposable.
+Create these as **embedded level strings**, not uploaded online levels, so no
+save file or `CCLocalLevels.dat` edit is needed. Use a dedicated test bottle so
+stats and saves are disposable.
 
 | Variant | Design | Used for |
 |---|---|---|
 | `auto_flat` | Flat corridor, no obstacles, end portal, 10–15 s, silent or short song | Basic success, audio on/off, FPS/settings, suffix, soak |
-| `auto_death` | Flat start with one unavoidable hazard, then auto-safe section or a stop action after respawn | Death/respawn discard, multiple discards |
+| `auto_death` | `auto_flat` with one unavoidable spike near the start, then the normal respawn | Death/respawn discard, multiple discards |
 | `auto_music` | Short level, music continues after completion | `Delay + music end` auto-stop |
 | `auto_heavy` | Auto-completable but visually heavy (many objects/particles) | Queue depth, duplicated frames, backpressure |
 | `auto_shader` | Auto level with a shader/effect section | Orientation and golden-frame visual regression |
+
+`auto_death` is currently generated from the `auto_flat` string by inserting the
+spike object `1,8,2,300,3,15;` after the first object, so it respawns repeatedly
+until the harness stops.
 
 Notes:
 
@@ -308,6 +331,19 @@ Stage 1 cases:
 * `flat-audio` — embedded `auto_flat`, audio on, completes on level end.
 * `flat-video` — same level, audio off.
 
+Stage 2 cases:
+
+* `death-discard` — `auto_death`, stop `delayFrames` after the first respawn;
+  exactly one discard and one surviving attempt.
+* `multi-discard` — `auto_death`, stop after three respawns; three discards.
+* `manual-restart` — `auto_flat`, `restart` at frame 120; recording continues
+  and no discard is logged.
+* `quit-abort` — `auto_flat`, `quit` at frame 120; no recording artifacts.
+* `abort-mid-recording` — `auto_flat`, `end.mode: abort`; no recording
+  artifacts, abort recorded in the helper log.
+* `existing-suffix` — `auto_flat` with a pre-existing output; writes `_2.mp4`
+  and leaves the original untouched.
+
 `VAAPI_PLAYTEST` defaults to `OFF`. A normal build excludes
 `src/playtest.cpp`; the binary does not contain the harness markers. Use
 `--build --install` before a playtest run, then rebuild normally to return the
@@ -335,6 +371,13 @@ test bottle/instance. It must not delete unrelated recordings.
 
 ### Verification checks
 
+Each case carries a `_verify` block that tells the runner what to expect. It
+supports `outcome`, `audio`, `fps`, `artifacts` (`present`/`absent`),
+`requireCompletedLevel`, `requireStatus`, `discards`, `minDiscards`, `reason`,
+`minDurationSeconds`, `maxDurationSeconds`, `logMarkers`, `forbidLogMarkers`,
+`helperDiscardLogs`, `forbidHelperDiscardLog`, `existingOutput`, and
+`requireHelperLog` (default `true`).
+
 Common checks for every case:
 
 * Expected `report.json` outcome and `ok` value.
@@ -355,10 +398,11 @@ Common checks for every case:
 
 Case-specific checks:
 
-* **Discard:** log contains the discard line, helper continues, final video
-  contains only the surviving attempt, no partial MP4 from the discarded one.
-* **Abort/quit:** no MP4, `.status.json`, or `.ffmpeg.log`; log says the session
-  aborted/cancelled.
+* **Discard:** the helper log contains a `discarding attempt after` line per
+  discard, `report.discards` matches, and the final video contains only the
+  surviving attempt's frames.
+* **Abort/quit:** no MP4, `.status.json`, or `.ffmpeg.log`; the helper log
+  records the abort/cancel and `report.outcome` is `quit`/`aborted`.
 * **Auto-stop fixed delay:** stop timestamp is within tolerance of
   `level end + endscreen-seconds`.
 * **Auto-stop music-end:** log shows the waiting line and the stop after the
@@ -372,17 +416,20 @@ Case-specific checks:
 
 ### Helper session log
 
-Add a `<output>.helper.log` sidecar (or a `--log` option) so the verifier can
-check helper-side lines such as:
+The helper accepts `--log PATH` and writes a `<output>.helper.log` sidecar, so
+the verifier can check helper-side lines even though the Wine launch path hides
+stdout/stderr:
 
 * `PCM buffered: N samples, stale 0, gap 0`
-* `discarding attempt`
+* `discarding attempt after`
 * `recording aborted`
+* `finished frames=<n> ffmpeg_exit=<n> outcome=<...>`
 * helper timing lines with `--debug-timing`
 
-Today the helper is launched through `cmd /c start /unix` with its output hidden
-by `CREATE_NO_WINDOW`; asserting these lines from the outside is awkward. A
-self-written sidecar is simpler and survives the Wine launch path.
+The mod passes `settings.output + ".helper.log"` to the helper only when a
+session log is requested; normal installs leave `RecorderSettings.sessionLog`
+empty and the helper writes no sidecar. The harness records the path in
+`report.json` as `helperLog`.
 
 ## Initial test matrix
 
@@ -400,6 +447,7 @@ self-written sidecar is simpler and survives the Wine launch path.
 | `multi-discard` | `auto_death` | stop after several respawns | multiple discard lines, one surviving attempt |
 | `manual-restart` | `auto_flat` | restart mid-recording | recording continues, no discard |
 | `quit-abort` | `auto_flat` | quit while recording | no artifacts |
+| `abort-mid-recording` | `auto_flat` | abort end mode | no artifacts, helper abort log |
 | `complete-fixed` | `auto_flat` | complete, fixed delay | stop timing |
 | `complete-music` | `auto_music` | complete, music-end | waiting line, stop after music |
 | `existing-suffix` | `auto_flat` | run twice | `_2.mp4`, original hash unchanged |
@@ -424,14 +472,14 @@ black-frame regressions, but not subjective quality.
 
 ## Rollout
 
-### Stage 1 — Minimal success path
+### Stage 1 — Minimal success path (implemented)
 
 * Create `auto_flat`.
 * Add the job reader, level loader, recorder start override, and `report.json`.
 * Add `scripts/playtest/run.py` with launch/wait/ffprobe/log checks.
 * Gate everything behind `VAAPI_PLAYTEST` and the job file.
 
-### Stage 2 — Lifecycle
+### Stage 2 — Lifecycle (implemented)
 
 * Add `auto_death`, built-in restart/death actions, and quit/abort.
 * Add the discard, abort, suffix, and cleanup assertions.
@@ -477,3 +525,9 @@ black-frame regressions, but not subjective quality.
   otherwise it requires an installed playtest build and verifies the marker.
 * **Bottle isolation:** the runner uses the configured bottle and refuses to
   start when Geometry Dash is already running.
+* **Death detection:** hook `PlayerObject::playerDestroyed`, not
+  `PlayLayer::destroyPlayer`, which also fires for non-fatal collisions.
+* **Helper logging:** opt-in `--log PATH` sidecar threaded through
+  `RecorderSettings.sessionLog`; empty for normal installs.
+* **Artifact modes:** `_verify.artifacts` selects `present` (MP4+status+ffmpeg
+  log required) or `absent` (none allowed, helper log still checked).

@@ -55,11 +55,14 @@ struct Job {
     std::string levelString;
     int builtinId = -1;
     std::string localName;
+    int levelId = 7770001;
     SessionOverrides overrides;
     std::vector<Action> actions;
     EndMode endMode = EndMode::OnLevelComplete;
     uint64_t endFrames = 0;
     double endSeconds = 0.0;
+    uint64_t deathDelayFrames = 30;
+    int deathCount = 1;
     double timeoutSeconds = 120.0;
     std::string expect;
 };
@@ -77,6 +80,9 @@ struct State {
     uint64_t capturedFrames = 0;
     uint64_t nextAction = 0;
     uint64_t completeStopFrame = 0;
+    uint64_t deathStopFrame = 0;
+    bool deathObserved = false;
+    int deathsSeen = 0;
     int discards = 0;
     std::chrono::steady_clock::time_point startedSteady;
 
@@ -87,6 +93,7 @@ struct State {
     std::string reason;
     std::string error;
     std::string outputPath;
+    std::string helperLogPath;
     std::string startedAt;
     std::string finishedAt;
 };
@@ -193,6 +200,7 @@ void writeReport() {
         {"outcome", g_state.outcome},
         {"reason", g_state.reason},
         {"outputPath", g_state.outputPath},
+        {"helperLog", g_state.helperLogPath},
         {"discards", static_cast<int64_t>(g_state.discards)},
         {"completedLevel", g_state.completed},
         {"error", g_state.error},
@@ -249,6 +257,19 @@ void performAction(std::string const& action) {
         ++g_state.discards;
         return;
     }
+    if (action == "die") {
+        // Use the real death notification; `destroyPlayer` also fires for
+        // non-fatal collisions and does not reliably kill the player.
+        if (auto* playLayer = PlayLayer::get(); playLayer && playLayer->m_player1) {
+            playLayer->m_player1->playerDestroyed(false);
+        }
+        return;
+    }
+    if (action == "respawn") {
+        // Respawning is automatic after a death; the action exists so a job
+        // can document its intent and emit a marker.
+        return;
+    }
     if (action == "restart") {
         if (auto* playLayer = PlayLayer::get()) playLayer->resetLevel();
         return;
@@ -299,6 +320,12 @@ void evaluateEndCondition() {
                 requestStop("onLevelComplete");
             }
             break;
+        case EndMode::OnDeath:
+            if (g_state.deathStopFrame > 0 &&
+                g_state.capturedFrames >= g_state.deathStopFrame) {
+                requestStop("onDeath");
+            }
+            break;
         case EndMode::Abort:
             // Cancellation does not produce a recorder completion callback, so
             // the harness owns the report for this path.
@@ -343,18 +370,29 @@ bool parseJob(std::string const& text, Job& job, std::string& error) {
     job.localName = jsonString(level, "localName", "");
     job.levelString = jsonString(level, "levelString", "");
     auto embedded = jsonString(level, "embedded", "");
-    if (!embedded.empty() && embedded != "auto_flat") {
+    if (!embedded.empty() && embedded != "auto_flat" && embedded != "auto_death") {
         error = "unknown embedded level '" + embedded + "'";
         return false;
     }
-    if (job.levelString == "auto_flat") job.levelString.clear();
+    if (job.levelString == "auto_flat" || job.levelString == "auto_death") {
+        embedded = job.levelString;
+        job.levelString.clear();
+    }
     if (job.builtinId >= 0) {
         job.levelSource = "builtin";
     } else if (!job.localName.empty()) {
         job.levelSource = "local";
     } else {
         job.levelSource = "embedded";
-        if (job.levelString.empty()) job.levelString = kAutoFlat;
+        if (embedded == "auto_death") {
+            job.levelName = "VAAPI Auto Death";
+            job.levelId = 7770002;
+            if (job.levelString.empty()) job.levelString = makeAutoDeathLevel();
+        } else {
+            job.levelName = "VAAPI Auto";
+            job.levelId = 7770001;
+            if (job.levelString.empty()) job.levelString = kAutoFlat;
+        }
     }
 
     auto record = jsonObject(root, "record");
@@ -414,6 +452,10 @@ bool parseJob(std::string const& text, Job& job, std::string& error) {
     job.endMode = *mode;
     job.endFrames = static_cast<uint64_t>(std::max<int64_t>(0, jsonInt(end, "frames", 0)));
     job.endSeconds = std::max(0.0, jsonDouble(end, "seconds", 0.0));
+    job.deathDelayFrames = static_cast<uint64_t>(
+        std::clamp<int64_t>(jsonInt(end, "delayFrames", 30), 0, 100000));
+    job.deathCount = static_cast<int>(
+        std::clamp<int64_t>(jsonInt(end, "deaths", 1), 1, 1000));
     return true;
 }
 
@@ -437,7 +479,7 @@ void loadJob() {
     }
 
     g_state.active = true;
-    g_state.job.levelName = "VAAPI Auto";
+    if (g_state.job.levelName.empty()) g_state.job.levelName = "VAAPI Auto";
     geode::log::info("PLAYTEST ready job={}", g_state.job.id);
     renameJobOutOfTheWay();
 }
@@ -448,8 +490,8 @@ void loadEmbeddedLevel() {
         failJob("loadLevel", "GJGameLevel::create() returned null");
         return;
     }
-    level->m_levelName = "VAAPI Auto";
-    level->m_levelID = 7770001;
+    level->m_levelName = g_state.job.levelName.empty() ? "VAAPI Auto" : g_state.job.levelName;
+    level->m_levelID = g_state.job.levelId;
     level->m_levelString = g_state.job.levelString;
     level->m_levelType = GJLevelType::Saved;
     level->m_isEditable = false;
@@ -547,6 +589,8 @@ void onPlayLayerEntered() {
 
     g_state.settings = buildRecorderSettings(playLayer->m_level, g_state.job.overrides);
     g_state.outputPath = g_state.settings.output;
+    g_state.helperLogPath = g_state.settings.output + ".helper.log";
+    g_state.settings.sessionLog = g_state.helperLogPath;
 
     std::string error;
     if (!startRecordingWithSettings(g_state.settings, error)) {
@@ -599,6 +643,34 @@ void onLevelComplete() {
     g_state.completeStopFrame = std::max<uint64_t>(g_state.capturedFrames, 1) + extra;
     geode::log::info("PLAYTEST level_complete frame={} stopFrame={}", g_state.capturedFrames,
                      g_state.completeStopFrame);
+}
+
+void onPlayerDeath() {
+    if (!g_state.active || g_state.stopping || g_state.reportWritten) return;
+    if (g_state.job.endMode != EndMode::OnDeath) return;
+    if (!g_state.deathObserved) {
+        g_state.deathObserved = true;
+        geode::log::info("PLAYTEST death frame={}", g_state.capturedFrames);
+    }
+}
+
+void onRespawn(bool discarded) {
+    if (!g_state.active || g_state.stopping || g_state.reportWritten) return;
+    if (discarded) {
+        ++g_state.discards;
+        ++g_state.deathsSeen;
+    }
+    if (g_state.job.endMode != EndMode::OnDeath || !g_state.deathObserved ||
+        g_state.deathStopFrame > 0) {
+        return;
+    }
+    // `resetLevel` performs the automatic discard for a death. Arming the stop
+    // here guarantees the final recording contains only the respawned attempt.
+    if (!discarded) return;
+    if (g_state.deathsSeen < g_state.job.deathCount) return;
+    g_state.deathStopFrame = g_state.capturedFrames + g_state.job.deathDelayFrames;
+    geode::log::info("PLAYTEST respawn frame={} stopFrame={} discards={}", g_state.capturedFrames,
+                     g_state.deathStopFrame, g_state.discards);
 }
 
 void onQuit() {
