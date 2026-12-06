@@ -16,7 +16,9 @@ helper rows use the Flatpak sandbox.
   `RecorderSettings` and the helper launch args.
 - Mod-side per-session histograms for capture total, queue reserve, render,
   readback, queue publish, video/audio socket send, and `FINAL` round-trip.
-  p50/p95/max are logged once per session.
+  p50/p95/max are logged once per session; capture total also logs p99. Game
+  update deltas log p50/p95/p99/max for frame-pacing comparisons. With Force
+  TPS enabled, these are simulation deltas, not display cadence.
 - Mod-side startup marks for audio tap, helper spawn, video connect, audio
   connect, queue/FBO setup, first frame, and total `Recorder::start()` wall time.
 - Helper `--debug-timing`: one line per session with startup, first frame,
@@ -35,6 +37,7 @@ clamped at 1000 s, which is enough for p50/p95 guardrails.
 | Metric | Source | Meaning |
 |---|---|---|
 | `frame` | mod, `captureFrame` | Game-thread cost from queue reserve through publish, including render and readback |
+| `game update delta` | mod, `GJBaseGameLayer::update` | Engine-supplied update interval during the recording; a frame-pacing proxy when Force TPS is off, not a display-present/FPS measurement |
 | `reserve` / `publish` | mod, `FrameQueue` | Bounded queue handoff cost; expected to be sub-millisecond |
 | `render` | mod, `RenderTexture::capture` | `node->visit()` into the FBO |
 | `readback` | mod, `RenderTexture::capture` | Synchronous `glReadPixels`; with PBO, only the asynchronous issue+fence cost |

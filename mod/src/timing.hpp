@@ -12,7 +12,7 @@ namespace vaapi_recorder {
 
 /// Fixed-size log-bucket histogram for per-session latency collection.
 ///
-/// Phase 0 only needs p50/p95, so keeping every frame's duration is wasteful:
+/// Keeping every frame's duration is wasteful:
 /// an hour at 60 fps would be hundreds of thousands of samples per stage. The
 /// buckets cover sub-microsecond to second-scale stalls while staying tiny and
 /// allocation-free after construction. Recording is opt-in so the production
@@ -39,6 +39,7 @@ public:
         uint64_t count = 0;
         double p50Ms = 0.0;
         double p95Ms = 0.0;
+        double p99Ms = 0.0;
         double maxMs = 0.0;
     };
 
@@ -50,8 +51,10 @@ public:
 
         const uint64_t p50Rank = (m_count + 1) / 2;
         const uint64_t p95Rank = (m_count * 95 + 99) / 100;
+        const uint64_t p99Rank = (m_count * 99 + 99) / 100;
         uint64_t seen = 0;
         bool gotP50 = false;
+        bool gotP95 = false;
         for (size_t i = 0; i < kBuckets; ++i) {
             if (m_buckets[i] == 0) continue;
             seen += m_buckets[i];
@@ -59,8 +62,12 @@ public:
                 result.p50Ms = bucketUpperUs(i) / 1000.0;
                 gotP50 = true;
             }
-            if (seen >= p95Rank) {
+            if (!gotP95 && seen >= p95Rank) {
                 result.p95Ms = bucketUpperUs(i) / 1000.0;
+                gotP95 = true;
+            }
+            if (seen >= p99Rank) {
+                result.p99Ms = bucketUpperUs(i) / 1000.0;
                 break;
             }
         }
