@@ -136,7 +136,7 @@ Rate control stays fixed at CQP. `0` is not exposed for `-global_quality` becaus
 
 ## Extension points
 
-* **Performance:** the bounded frame queue, `/dev/shm` video/audio buffering, and 3-buffer PBO readback are in place. The next optional step is Phase 3b (single render + present + `vflip`) only if measurements show the double render matters; the current main-thread cost is dominated by the ~0.7 ms PBO copy, which would need a shared-context worker to remove.
+* **Performance:** the bounded frame queue, `/dev/shm` video/audio buffering, and 3-buffer PBO readback are in place. Phase 3b (single render + present + `vflip`) is deferred: five 1080p/60 DEGAUSS runs with Force TPS off measured render at 0.159–0.175 ms p50 versus a 0.703 ms p50 PBO copy, with no dropped frames. Reopen it only if a controlled comparison shows a meaningful gameplay benefit; see `docs/ROADMAP.md` for the measurements and caveats.
 * **Audio:** v9 makes PCM authoritative: a pass-through DSP feeds a lock-free ring, a dedicated socket carries monotonic sample-indexed chunks, and the helper muxes 32-bit FLAC by sample timing. Source-track separation is out of scope.
 * **Session abort:** leaving a level sends `kAbortFrameIndex`; the helper kills ffmpeg, deletes the `/dev/shm` buffers and exits without publishing a video or status file. This is distinct from the respawn discard, which restarts ffmpeg inside the same session.
 * **Other codecs:** would require reintroducing codec selection and protocol validation; intentionally out of scope for this prototype.

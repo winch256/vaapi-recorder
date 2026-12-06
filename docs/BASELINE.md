@@ -1,6 +1,6 @@
 # Baseline — Phase 0
 
-Status: **Phase 0 complete; Phase 3 PBO results appended.** This file is the
+Status: **Phase 0 complete; Phase 3 PBO results and Phase 3b decision appended.** This file is the
 Phase 0 baseline of record for `docs/ROADMAP.md`, with the controlled Phase 3
 PBO before/after table added at the end of the in-game section. Later phases
 must name the row they improve or the failure they remove.
@@ -272,6 +272,34 @@ Interpretation:
 - Against the Phase 0 real-level baseline (`frame` 1.791/2.303, `readback`
   1.663/2.047) the PBO p50 is roughly half, but content and harness differ.
   Compare the PBO on/off rows for the controlled effect.
+
+## Phase 3b decision — DEGAUSS, Force TPS off
+
+Five real-level recordings measured 2026-12-06 at 1920x1080/60 with PBO on,
+queue depth 3, audio on (44.1 kHz), and CQP 20. These runs exercise the actual
+scene, but there was no matched recording-off control. Values below are ranges
+across the five per-session summaries; the histogram reports bucket upper bounds
+(about 12.5% resolution).
+
+| Metric | Five-run range |
+|---|---:|
+| `frame` p50 / p95 / p99 | 0.895–0.959 / 1.663–1.791 / 2.559–2.815 ms |
+| `render` p50 / p95 | 0.159–0.175 / 0.447–0.479 ms |
+| `pbo copy` p50 / p95 | 0.703 / 1.151 ms |
+| Game update delta p50 / p95 / p99 | 5.631 / 7.679–11.263 / 12.287 ms |
+| Game update delta max | 18.431–22.527 ms |
+| Dropped / duplicated frames | 0 / 1 in every successful take |
+
+**Decision: defer Phase 3b.** The extra FBO render measured about 0.16 ms at
+the median, while the PBO copy measured about 0.70 ms. The capture path had no
+drops, and the update-delta p99 was 12.287 ms. This evidence does not show the
+extra render is a material bottleneck, so the expected gain from single-render /
+present plus `vflip` is too small to justify the visual and pipeline changes now.
+The 18–22.5 ms update-delta maxima are occasional spikes, but without a matched
+recording-off or displayed-frame-time measurement they cannot be attributed to
+recording. Three of the five takes included discarded attempts; their timing
+histograms aggregate across those attempts. Reopen Phase 3b if controlled
+frame-time comparisons show a meaningful gameplay improvement.
 
 ## What later phases must cite
 

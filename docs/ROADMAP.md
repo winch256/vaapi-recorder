@@ -309,8 +309,18 @@ optimization.
   `pbo-disabled`, `pbo-queue1-audio`, `auto-shader` (golden-frame orientation),
   and the queue-depth sweep. `queue-depth-1` now allows a bounded duplicate
   because the PBO path can publish one at startup.
-- **3b not started:** the remaining main-thread cost is the ~0.7 ms PBO copy, not
-  the double render, so neither single-render nor `vflip` evidence is present yet.
+- **Phase 3b decision (2026-12-06): deferred; current evidence does not justify
+  implementation.** Five 1080p/60 DEGAUSS recordings with Force TPS off measured
+  `render` p50 0.159–0.175 ms (p95 0.447–0.479 ms), while `pbo copy` was
+  0.703 ms p50 / 1.151 ms p95. `frame` was 0.895–0.959 ms p50, 1.663–1.791 ms
+  p95, and 2.559–2.815 ms p99. All five finished with zero dropped frames and
+  one duplicate. Game update delta p95 was 7.679–11.263 ms and p99 12.287 ms;
+  maxima were 18.431–22.527 ms. These measurements point to the PBO copy, not
+  the extra render, as the larger capture cost. The update-delta maxima merit
+  watching, but do not attribute those spikes to recording without a matched
+  no-recording or displayed-frame-time comparison. Three runs included discarded
+  attempts, so their session histograms aggregate those attempts too. Revisit 3b
+  only if a controlled comparison shows a meaningful gameplay/frame-pacing gain.
 
 ### Acceptance
 
@@ -454,7 +464,8 @@ Phase 1 needs a versioned protocol change. Keep it small and explicit:
 - Shared-memory video transport (only if profiling shows socket copies dominate).
 - x11grab/PipeWire capture pivot (fallback only if in-mod capture stays too costly
   after Phase 3).
-- Single-render/present (Phase 3b only if PBO is insufficient).
+- Single-render/present (Phase 3b deferred; reopen only with evidence of
+  meaningful gameplay benefit).
 - VFR/PTS-based capture and audio-clock drift compensation (revisit if sync errors
   are measured).
 - Proper >2-channel downmix (document current stereo behavior; implement only if
