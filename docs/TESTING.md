@@ -179,8 +179,10 @@ background helper launch.
   Finalizing. Confirm there is never a second helper process, a second session
   log line, or an output file from an overlapping session.
 * Change **Output FPS**, **Extra Seconds After Level End**, **Force High TPS**, or
-  **Hide Preview** during a take. Confirm the current take keeps its startup
-  values and the next take uses the new ones.
+  **Hide Preview** between two takes. The mod settings UI is not reachable while
+  a take is running, so confirm instead that the next take uses the new values.
+  Mid-take immutability is guaranteed by the session snapshot and needs no
+  separate in-game check.
 * Set the output directory (and optionally the helper path) to a directory
   containing spaces and `&`. Record and confirm the helper receives the exact
   path, the file is written there, and no shell error appears in the helper log.
