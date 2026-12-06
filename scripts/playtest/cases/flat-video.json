@@ -23,6 +23,8 @@
     "audio": false,
     "fps": 60,
     "requireCompletedLevel": true,
+    "notificationTexts": ["Recording saved:"],
+    "notificationIcons": ["success"],
     "requireStatus": true,
     "discards": 0,
     "minDurationSeconds": 3.0,

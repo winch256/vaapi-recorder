@@ -11,6 +11,7 @@
 #include <Geode/binding/GJGameLevel.hpp>
 #include <Geode/binding/LevelTools.hpp>
 #include <Geode/binding/LocalLevelManager.hpp>
+#include <Geode/binding/LevelInfoLayer.hpp>
 #include <Geode/binding/PlayLayer.hpp>
 #include <matjson.hpp>
 
@@ -38,6 +39,11 @@ constexpr char const* kReportPath = "C:/vaapi-recorder-playtest/report.json";
 struct Action {
     uint64_t atFrame = 0;
     std::string name;
+};
+
+struct UiControlRect {
+    int tag = 0;
+    float left = 0.f, bottom = 0.f, right = 0.f, top = 0.f;
 };
 
 enum class EndMode {
@@ -109,6 +115,13 @@ struct State {
     std::string helperLogPath;
     std::string startedAt;
     std::string finishedAt;
+    bool recordButtonSeen = false;
+    float buttonX = 0.f, buttonY = 0.f, buttonWidth = 0.f, buttonHeight = 0.f;
+    float screenWidth = 0.f, screenHeight = 0.f;
+    std::vector<std::pair<std::string, std::string>> notifications;
+    std::vector<UiControlRect> levelInfoControls;
+    bool viaRecordButton = false;
+    bool recordButtonRequestConsumed = false;
 };
 
 State g_state;
@@ -206,6 +219,30 @@ void writeReport() {
 
     auto outputs = matjson::Value::array();
     for (auto const& path : g_state.soakOutputs) outputs.push(path);
+    auto notificationList = matjson::Value::array();
+    for (auto const& [text, icon] : g_state.notifications) {
+        notificationList.push(matjson::makeObject({{"text", text}, {"icon", icon}}));
+    }
+    auto ui = matjson::makeObject({
+        {"recordButtonSeen", g_state.recordButtonSeen},
+        {"buttonX", static_cast<double>(g_state.buttonX)},
+        {"buttonY", static_cast<double>(g_state.buttonY)},
+        {"buttonWidth", static_cast<double>(g_state.buttonWidth)},
+        {"buttonHeight", static_cast<double>(g_state.buttonHeight)},
+        {"screenWidth", static_cast<double>(g_state.screenWidth)},
+        {"screenHeight", static_cast<double>(g_state.screenHeight)},
+    });
+    auto controls = matjson::Value::array();
+    for (auto const& rect : g_state.levelInfoControls) {
+        controls.push(matjson::makeObject({
+            {"tag", static_cast<int64_t>(rect.tag)},
+            {"left", static_cast<double>(rect.left)},
+            {"bottom", static_cast<double>(rect.bottom)},
+            {"right", static_cast<double>(rect.right)},
+            {"top", static_cast<double>(rect.top)},
+        }));
+    }
+    ui["levelInfoControls"] = controls;
 
     auto report = matjson::makeObject({
         {"jobId", job.id},
@@ -222,6 +259,8 @@ void writeReport() {
         {"discards", static_cast<int64_t>(g_state.discards)},
         {"completedLevel", g_state.completed},
         {"error", g_state.error},
+        {"ui", ui},
+        {"notifications", notificationList},
     });
 
     std::ofstream out(kReportPath, std::ios::binary | std::ios::trunc);
@@ -411,6 +450,7 @@ bool parseJob(std::string const& text, Job& job, std::string& error) {
 
     job.id = jsonString(root, "id", "unnamed");
     job.expect = jsonString(root, "expect", "");
+    g_state.viaRecordButton = jsonString(root, "launch", "") == "recordButton";
     job.timeoutSeconds = jsonDouble(root, "timeoutSeconds", 120.0);
 
     auto level = jsonObject(root, "level");
@@ -418,11 +458,13 @@ bool parseJob(std::string const& text, Job& job, std::string& error) {
     job.localName = jsonString(level, "localName", "");
     job.levelString = jsonString(level, "levelString", "");
     auto embedded = jsonString(level, "embedded", "");
-    if (!embedded.empty() && embedded != "auto_flat" && embedded != "auto_death") {
+    if (!embedded.empty() && embedded != "auto_flat" && embedded != "auto_death" &&
+        embedded != "auto_shader") {
         error = "unknown embedded level '" + embedded + "'";
         return false;
     }
-    if (job.levelString == "auto_flat" || job.levelString == "auto_death") {
+    if (job.levelString == "auto_flat" || job.levelString == "auto_death" ||
+        job.levelString == "auto_shader") {
         embedded = job.levelString;
         job.levelString.clear();
     }
@@ -436,6 +478,10 @@ bool parseJob(std::string const& text, Job& job, std::string& error) {
             job.levelName = "VAAPI Auto Death";
             job.levelId = 7770002;
             if (job.levelString.empty()) job.levelString = makeAutoDeathLevel();
+        } else if (embedded == "auto_shader") {
+            job.levelName = "VAAPI Auto Shader";
+            job.levelId = 7770003;
+            if (job.levelString.empty()) job.levelString = makeAutoShaderLevel();
         } else {
             job.levelName = "VAAPI Auto";
             job.levelId = 7770001;
@@ -560,7 +606,8 @@ void loadEmbeddedLevel() {
     g_state.job.levelName = level->m_levelName;
     g_state.job.levelSource = "embedded";
     g_state.levelId = level->m_levelID.value();
-    auto* scene = PlayLayer::scene(level, false);
+    auto* scene = g_state.viaRecordButton
+        ? LevelInfoLayer::scene(level, false) : PlayLayer::scene(level, false);
     if (!scene) {
         failJob("loadLevel", "PlayLayer::scene() returned null");
         return;
@@ -586,7 +633,8 @@ void loadJobLevel() {
         g_state.levelLoaded = true;
         geode::log::info("PLAYTEST level_loaded name={} id={}", level->m_levelName,
                          static_cast<int>(level->m_levelID));
-        auto* scene = PlayLayer::scene(level, false);
+        auto* scene = g_state.viaRecordButton
+            ? LevelInfoLayer::scene(level, false) : PlayLayer::scene(level, false);
         if (!scene) {
             failJob("loadLevel", "PlayLayer::scene() returned null");
             return;
@@ -613,7 +661,8 @@ void loadJobLevel() {
         g_state.levelLoaded = true;
         geode::log::info("PLAYTEST level_loaded name={} id={}", level->m_levelName,
                          static_cast<int>(level->m_levelID));
-        auto* scene = PlayLayer::scene(level, false);
+        auto* scene = g_state.viaRecordButton
+            ? LevelInfoLayer::scene(level, false) : PlayLayer::scene(level, false);
         if (!scene) {
             failJob("loadLevel", "PlayLayer::scene() returned null");
             return;
@@ -829,6 +878,39 @@ void onRecorderError(std::string const& error) {
     if (!g_state.active || g_state.reportWritten) return;
     g_state.stopping = true;
     finish(false, "error", "recorderError", error);
+}
+
+void onRecordButtonProbe(float x, float y, float width, float height,
+                         float screenWidth, float screenHeight) {
+    if (!g_state.active || g_state.reportWritten) return;
+    g_state.recordButtonSeen = true;
+    g_state.buttonX = x;
+    g_state.buttonY = y;
+    g_state.buttonWidth = width;
+    g_state.buttonHeight = height;
+    g_state.screenWidth = screenWidth;
+    g_state.screenHeight = screenHeight;
+}
+
+void onLevelInfoControlProbe(int tag, float left, float bottom, float right, float top) {
+    if (!g_state.active || g_state.reportWritten) return;
+    g_state.levelInfoControls.push_back({tag, left, bottom, right, top});
+}
+
+void onNotification(std::string const& text, std::string const& icon) {
+    if (!g_state.active || g_state.reportWritten) return;
+    g_state.notifications.emplace_back(text, icon);
+}
+
+bool consumeAutoRecordButtonRequest() {
+    if (!g_state.active || !g_state.viaRecordButton || g_state.recordButtonRequestConsumed ||
+        g_state.reportWritten) return false;
+    g_state.recordButtonRequestConsumed = true;
+    return true;
+}
+
+bool ownsRecordButtonStart() {
+    return g_state.active && g_state.viaRecordButton && !g_state.reportWritten;
 }
 
 } // namespace vaapi_recorder::playtest

@@ -18,6 +18,7 @@
 #include <Geode/cocos/platform/CCEGLView.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -38,6 +39,11 @@ using namespace vaapi_recorder;
 namespace {
 
 void notify(std::string const& text, geode::NotificationIcon icon) {
+#ifdef VAAPI_PLAYTEST
+    auto iconName = icon == geode::NotificationIcon::Success ? "success" :
+        icon == geode::NotificationIcon::Error ? "error" : "info";
+    vaapi_recorder::playtest::onNotification(text, iconName);
+#endif
     geode::queueInMainThread([text, icon] {
         geode::Notification::create(text, icon, 3.f)->show();
     });
@@ -206,6 +212,12 @@ void consumePendingRecord() {
     if (!playLayer || !playLayer->m_level) return;
 
     g_pendingRecord = false;
+#ifdef VAAPI_PLAYTEST
+    if (vaapi_recorder::playtest::ownsRecordButtonStart()) {
+        geode::log::debug("Playtest REC activation will use the harness settings snapshot");
+        return;
+    }
+#endif
     geode::log::debug("Starting deferred recording from the level menu button");
     startRecording();
 }
@@ -354,14 +366,62 @@ class $modify(RecordLevelInfoLayer, LevelInfoLayer) {
         );
         if (!item) return true;
 
-        // A small dedicated menu in the top-left corner keeps the utility
-        // button away from the level title, stats, and play controls.
+        // Place the utility control below the back button with enough vertical
+        // clearance for its hitbox on the compact game viewport.
         auto* menu = cocos2d::CCMenu::create();
         menu->setTag(kRecordMenuTag);
         menu->addChild(item);
         auto winSize = cocos2d::CCDirector::sharedDirector()->getWinSize();
-        menu->setPosition({26.f, winSize.height - 72.f});
+        menu->setPosition({26.f, winSize.height - 100.f});
         addChild(menu, 100);
+
+#ifdef VAAPI_PLAYTEST
+        auto const size = item->getContentSize();
+        vaapi_recorder::playtest::onRecordButtonProbe(
+            menu->getPositionX() + item->getPositionX(),
+            menu->getPositionY() + item->getPositionY(),
+            size.width, size.height, winSize.width, winSize.height);
+        auto* layerChildren = getChildren();
+        for (unsigned int i = 0; layerChildren && i < layerChildren->count(); ++i) {
+            auto* otherMenu = dynamic_cast<cocos2d::CCMenu*>(
+                layerChildren->objectAtIndex(i));
+            if (!otherMenu || otherMenu == menu || otherMenu->getTag() == kRecordMenuTag ||
+                !otherMenu->isVisible()) continue;
+
+            auto* menuItems = otherMenu->getChildren();
+            for (unsigned int j = 0; menuItems && j < menuItems->count(); ++j) {
+                auto* control = dynamic_cast<cocos2d::CCMenuItem*>(
+                    menuItems->objectAtIndex(j));
+                if (!control || !control->isVisible()) continue;
+
+                auto const controlSize = control->getContentSize();
+                auto const anchor = control->getAnchorPoint();
+                auto const left = -anchor.x * controlSize.width;
+                auto const right = (1.f - anchor.x) * controlSize.width;
+                auto const bottom = -anchor.y * controlSize.height;
+                auto const top = (1.f - anchor.y) * controlSize.height;
+                std::array<cocos2d::CCPoint, 4> corners{
+                    control->convertToWorldSpace({left, bottom}),
+                    control->convertToWorldSpace({left, top}),
+                    control->convertToWorldSpace({right, bottom}),
+                    control->convertToWorldSpace({right, top}),
+                };
+                float minX = corners[0].x, maxX = corners[0].x;
+                float minY = corners[0].y, maxY = corners[0].y;
+                for (auto const& point : corners) {
+                    minX = std::min(minX, point.x);
+                    maxX = std::max(maxX, point.x);
+                    minY = std::min(minY, point.y);
+                    maxY = std::max(maxY, point.y);
+                }
+                vaapi_recorder::playtest::onLevelInfoControlProbe(
+                    control->getTag(), minX, minY, maxX, maxY);
+            }
+        }
+        if (vaapi_recorder::playtest::consumeAutoRecordButtonRequest()) {
+            geode::queueInMainThread([this, item] { this->onRecordPlay(item); });
+        }
+#endif
 
         geode::log::debug("Added VAAPI Record button at ({}, {})",
                           menu->getPositionX(), menu->getPositionY());

@@ -1,0 +1,35 @@
+{
+  "id": "flat-record-button",
+  "launch": "recordButton",
+  "level": { "embedded": "auto_flat" },
+  "record": {
+    "audio": false,
+    "fps": 60,
+    "quality": 20,
+    "asyncDepth": 4,
+    "bDepth": 1,
+    "gop": 120,
+    "queueDepth": 3,
+    "forceTps": true,
+    "tiles": "0x0",
+    "endscreenSeconds": 1.0,
+    "autoStopOnMusic": false
+  },
+  "actions": [],
+  "end": { "mode": "onLevelComplete" },
+  "timeoutSeconds": 120,
+  "expect": "success",
+  "_verify": {
+    "outcome": "completed",
+    "audio": false,
+    "fps": 60,
+    "requireCompletedLevel": true,
+    "requireStatus": true,
+    "requireRecordButton": true,
+    "notificationTexts": ["Recording started.", "Recording saved:"],
+    "notificationIcons": ["success"],
+    "discards": 0,
+    "minDurationSeconds": 3.0,
+    "maxDurationSeconds": 30.0
+  }
+}

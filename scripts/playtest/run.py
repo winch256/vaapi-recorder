@@ -570,6 +570,48 @@ def middle_frame_stats(path: Path, duration: float) -> tuple[bool, str]:
     return True, f"max luma={max(data)}, mean={sum(data) / len(data):.1f}"
 
 
+def extract_rgb_frame(path: Path, second: float, width: int, height: int) -> bytes | None:
+    try:
+        result = subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-ss", f"{second:.3f}", "-i", str(path),
+                "-frames:v", "1", "-vf", f"scale={width}:{height}:flags=area",
+                "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    expected = width * height * 3
+    return result.stdout if result.returncode == 0 and len(result.stdout) == expected else None
+
+
+def compare_golden_frame(
+    video: Path, golden: Path, second: float, width: int, height: int,
+    max_mean_error: float,
+) -> tuple[bool, str]:
+    try:
+        reference = golden.read_bytes()
+    except OSError as exc:
+        return False, f"cannot read golden frame: {exc}"
+    header = f"P6\n{width} {height}\n255\n".encode("ascii")
+    if not reference.startswith(header):
+        return False, f"invalid PPM header or dimensions in {golden}"
+    reference = reference[len(header):]
+    actual = extract_rgb_frame(video, second, width, height)
+    if actual is None:
+        return False, "could not decode requested video frame"
+    if len(reference) != len(actual):
+        return False, f"reference has {len(reference)} bytes; expected {len(actual)}"
+    mean_error = sum(abs(a - b) for a, b in zip(actual, reference)) / len(actual)
+    return mean_error <= max_mean_error, (
+        f"mean RGB absolute error={mean_error:.2f}, limit={max_mean_error:.2f}; "
+        f"frame={second:.3f}s {width}x{height}"
+    )
+
+
 def audio_peak_db(path: Path) -> float | None:
     try:
         result = run_capture(
@@ -645,6 +687,53 @@ def verify(
             f"expected {expected_outcomes}, got {report.get('outcome')}",
         )
         errors = report.get("error") or ""
+        if verify_cfg.get("requireRecordButton"):
+            ui = report.get("ui") or {}
+            seen = ui.get("recordButtonSeen") is True
+            checks.add("REC button was observed", seen, json.dumps(ui)[:300])
+            if seen:
+                x = float(ui.get("buttonX", 0))
+                y = float(ui.get("buttonY", 0))
+                width = float(ui.get("buttonWidth", 0))
+                height = float(ui.get("buttonHeight", 0))
+                screen_width = float(ui.get("screenWidth", 0))
+                screen_height = float(ui.get("screenHeight", 0))
+                checks.add("REC button is inside screen",
+                    width > 0 and height > 0 and x - width / 2 >= 0
+                    and y - height / 2 >= 0
+                    and x + width / 2 <= screen_width
+                    and y + height / 2 <= screen_height,
+                    f"button=({x:.1f},{y:.1f},{width:.1f},{height:.1f}) "
+                    f"screen={screen_width:.1f}x{screen_height:.1f}")
+                checks.add("REC button is in top-left utility area",
+                    x < screen_width / 2 and y > screen_height / 2,
+                    f"center=({x:.1f},{y:.1f}) screen={screen_width:.1f}x{screen_height:.1f}")
+                controls = ui.get("levelInfoControls") or []
+                checks.add("level-info controls were measured", bool(controls),
+                           f"count={len(controls)}")
+                rec_left, rec_right = x - width / 2, x + width / 2
+                rec_bottom, rec_top = y - height / 2, y + height / 2
+                overlaps = []
+                for control in controls:
+                    if (rec_left < float(control.get("right", 0))
+                            and rec_right > float(control.get("left", 0))
+                            and rec_bottom < float(control.get("top", 0))
+                            and rec_top > float(control.get("bottom", 0))):
+                        overlaps.append(control)
+                checks.add("REC button does not overlap level-info controls",
+                           not overlaps,
+                           json.dumps(overlaps[:5])[:500] if overlaps else
+                           f"checked {len(controls)} control bounds")
+        for expected in verify_cfg.get("notificationTexts", []):
+            notifications = report.get("notifications") or []
+            matched = [n for n in notifications if expected in str(n.get("text", ""))]
+            checks.add(f"notification contains {expected!r}", bool(matched),
+                       json.dumps(matched[:2])[:300])
+        for expected_icon in verify_cfg.get("notificationIcons", []):
+            notifications = report.get("notifications") or []
+            matched = [n for n in notifications if n.get("icon") == expected_icon]
+            checks.add(f"notification icon {expected_icon}", bool(matched),
+                       json.dumps(matched[:2])[:300])
         error_needles = verify_cfg.get("errorContains", [])
         if isinstance(error_needles, str):
             error_needles = [error_needles]
@@ -901,6 +990,22 @@ def verify(
             checks.add("full decode succeeds", ok, detail)
             ok, detail = middle_frame_stats(output, duration)
             checks.add("frame is not black", ok, detail)
+            if "goldenFrame" in verify_cfg:
+                golden_cfg = verify_cfg["goldenFrame"]
+                if isinstance(golden_cfg, str):
+                    golden_cfg = {"path": golden_cfg}
+                golden_path = Path(golden_cfg["path"])
+                if not golden_path.is_absolute():
+                    golden_path = ROOT / "scripts" / "playtest" / golden_path
+                ok, detail = compare_golden_frame(
+                    output,
+                    golden_path,
+                    float(golden_cfg.get("second", 2.0)),
+                    int(golden_cfg.get("width", 96)),
+                    int(golden_cfg.get("height", 54)),
+                    float(golden_cfg.get("maxMeanError", 12.0)),
+                )
+                checks.add("golden frame comparison", ok, detail)
             if expected_audio:
                 peak = audio_peak_db(output)
                 checks.add("audio is not silent", peak is not None and peak > -60.0,

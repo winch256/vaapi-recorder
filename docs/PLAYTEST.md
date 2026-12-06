@@ -1,9 +1,12 @@
 # In-Game Playtest Automation Plan
 
-Status: **Stage 3 implemented** (settings/timing/soak matrix and error paths).
+Status: **Stage 4 implemented** (shader golden-frame check and REC UI bounds,
+overlap, and notification assertions).
 The in-game harness, host runner/verifier, compile-time gating, lifecycle cases,
-and the Stage 3 settings matrix are in place; Stage 4 remains proposed for the
-v0.9.1 / protocol v8 tree.
+and the Stage 3 settings matrix are in place. The v0.9.1 / protocol v9 tree now
+records REC-button geometry and notification text/icon in its report, and the
+host verifier can assert those fields when the UI path is exercised. The shader
+fixture and its golden-frame comparison pass in the configured bottle.
 
 This document defines a narrow, deterministic way to let an AI agent (or CI)
 exercise the recorder in a real Geometry Dash session without a human at the
@@ -304,14 +307,16 @@ stats and saves are disposable.
 | `auto_flat` | Flat corridor, no obstacles, end portal, 10–15 s, silent or short song | Basic success, audio on/off, FPS/settings, suffix, soak, fixed/music auto-stop |
 | `auto_death` | `auto_flat` with one unavoidable spike near the start, then the normal respawn | Death/respawn discard, multiple discards |
 | `auto_heavy` | Auto-completable but visually heavy (many objects/particles) | Queue depth, duplicated frames, backpressure |
-| `auto_shader` | Auto level with a shader/effect section | Orientation and golden-frame visual regression |
+| `auto_shader` | Auto corridor with a grayscale shader trigger | Shader-layer orientation and golden-frame regression |
 
 `auto_death` is currently generated from the `auto_flat` string by inserting the
 spike object `1,8,2,300,3,15;` after the first object, so it respawns repeatedly
 until the harness stops. `auto_music` is not needed yet: the music-end case uses
 `auto_flat` plus the deterministic `end.musicStopAfterSeconds` hook, which
-exercises the same recorder branch. `auto_heavy` and `auto_shader` remain future
-work; the queue-depth cases currently use `auto_flat`.
+exercises the same recorder branch. `auto_shader` inserts the 2.2 grayscale
+trigger (object 2919, strength key 176) into the corridor so a captured frame
+exercises the `ShaderLayer` orientation hook. `auto_heavy` remains future work;
+the queue-depth cases currently use `auto_flat`.
 
 Notes:
 
@@ -529,8 +534,11 @@ empty and the helper writes no sidecar. The harness records the path in
 * First-run/installer UX.
 * Other GPUs, drivers, Wine/Bottles versions, and network conditions.
 
-Golden-frame comparison can cover orientation, crop, shader flips, and obvious
-black-frame regressions, but not subjective quality.
+Golden-frame comparison downsamples a configured video frame to RGB and checks
+its mean per-channel absolute error against a committed PPM reference. It can
+catch orientation, crop, shader-flip, and obvious black-frame regressions, but
+not subjective quality. `auto-shader.json` uses a frame after the grayscale
+trigger and a tolerance for AV1 encode variation.
 
 ## Rollout
 
@@ -560,10 +568,21 @@ black-frame regressions, but not subjective quality.
 
 ### Stage 4 — Visual and UI structure
 
-* Add `auto_shader` and golden-frame comparison.
-* Add a test hook for REC button existence/position/overlap and notification
-  text/icon.
-* Keep screenshots/vision optional and post-hoc, not in the pass/fail loop.
+* [x] Add `auto_shader` and configurable golden-frame comparison.
+* [x] Capture the grayscale reference at 2.5 seconds and pass the case against
+  it in the configured bottle (42 checks; RGB mean absolute error 0.05 against
+  an 18.0 limit on the validating run).
+* [x] Add report fields for REC button existence/geometry and notification
+  text/icon, plus optional host assertions (`requireRecordButton`,
+  `notificationTexts`, `notificationIcons`).
+* [x] Add a `launch: "recordButton"` route that opens `LevelInfoLayer`, probes
+  the injected REC control, and activates that control after initialization.
+  `flat-record-button` asserts that it was observed, stays inside the screen,
+  occupies the top-left utility area, and emits the expected start/save
+  notifications. The playtest report includes the bounds of visible menu items
+  in other level-info menus, and the host verifier checks that none intersect
+  the REC button.
+* [x] Keep screenshots/vision optional and post-hoc, not in the pass/fail loop.
 
 ## Risks and mitigations
 
