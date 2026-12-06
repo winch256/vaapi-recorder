@@ -2,7 +2,7 @@
 
 Status: **implemented**. The in-game harness, host runner/verifier, case suite,
 golden-frame check, and REC-button UI assertions are in place. The full matrix
-(26 cases plus the force-TPS cross-checks) passes in the dedicated `Geometry Dash
+(29 cases plus the force-TPS cross-checks) passes in the dedicated `Geometry Dash
 Auto Testing` bottle and writes evidence under `$OUTPUT_DIR`.
 
 The suite complements `docs/TESTING.md`; it does not replace manual
@@ -200,6 +200,7 @@ Job fields:
 | `level.embedded` | `auto_flat`, `auto_death`, or `auto_shader` |
 | `launch` | `recordButton` to exercise the level-info REC control |
 | `record` | Recorder overrides; omitted values use the documented defaults |
+| `record.usePbo` | `true` (default) for the PBO async readback path, `false` for synchronous `glReadPixels` |
 | `record.debugTiming` | Enable per-session timing lines |
 | `record.output` / `record.outputDirectory` | Override the output file/directory |
 | `record.helperPath` / `record.ffmpegPath` / `record.device` | Override runtime paths |
@@ -404,8 +405,11 @@ playtest run, then rebuild normally to return the bottle to a release install.
 | `phase2-async-start` | `auto_flat` | stop after 90 frames | `Start request` < 50 ms, overlap probe rejected |
 | `force-tps-on` | `auto_flat` | completes, force-TPS | duration/counters + cross-run match |
 | `force-tps-off` | `auto_flat` | completes, no force-TPS | duration/counters + cross-run match |
-| `queue-depth-1` | `auto_flat` | completes, queue depth 1 | no crash, handoff dropped/duplicated 0 |
+| `queue-depth-1` | `auto_flat` | completes, queue depth 1 | no crash, handoff dropped 0, duplicates bounded (PBO startup) |
 | `queue-depth-8` | `auto_flat` | completes, queue depth 8 | same |
+| `pbo-readback` | `auto_flat` | completes, PBO on | `readback PBO async`, no setup failure, handoff clean |
+| `pbo-disabled` | `auto_flat` | completes, PBO off | `readback synchronous`, no setup failure, handoff clean |
+| `pbo-queue1-audio` | `auto_flat` | completes, PBO on, queue depth 1, audio on | audio/video counters, `dropped 0`, bounded duplicates |
 | `stop-after-frames` | `auto_flat` | stop after 150 frames | reason, final status frames |
 | `stop-after-seconds` | `auto_flat` | stop after 1.5 s | reason, final status frames |
 | `complete-fixed` | `auto_flat` | `recorderStop`, fixed delay 0.5 s | production auto-stop, actual handoff-frame delay |

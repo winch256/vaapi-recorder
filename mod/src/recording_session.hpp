@@ -23,6 +23,7 @@ struct SessionOverrides {
     std::optional<uint32_t> queueDepth;
     std::optional<bool> audioEnabled;
     std::optional<bool> debugTiming;
+    std::optional<bool> usePbo;
     std::optional<double> endscreenSeconds;
     std::optional<bool> autoStopOnMusic;
     std::optional<bool> forceTps;

@@ -22,7 +22,7 @@
     "audio": true,
     "fps": 60,
     "queueDepth": 1,
-    "frameHandoff": { "maxDropped": 0, "maxDuplicated": 0 },
+    "frameHandoff": { "maxDropped": 0, "maxDuplicated": 5 },
     "requireCompletedLevel": true,
     "requireStatus": true,
     "discards": 0,

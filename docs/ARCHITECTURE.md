@@ -16,7 +16,7 @@ covers the runtime process/data-flow design.
 │  │   → v9 handshake + output path    │   TCP    │ bind 127.0.0.1:27184 (PCM)           │  │
 │  │   ← Ack with planned path         │◄─────────┤ plan free output path                │  │
 │  │ FMOD DSP → lock-free ring ────────┼─ TCP PCM►│ sample-indexed f32le → RAM PCM file   │  │
-│  │ FBO capture + glReadPixels        ├─────────►│ RGBA frames → ffmpeg stdin           │  │
+│  │ FBO capture + PBO readback        ├─────────►│ RGBA frames → ffmpeg stdin           │  │
 │  │ death/respawn → discard control   ├─────────►│ kill ffmpeg, clear RAM files         │  │
 │  │   ← fresh Ack (new planned path)  │◄─────────┤ restart ffmpeg, keep session open    │  │
 │  │ stop → final markers (both sockets)────────►│ drain PCM, wait ffmpeg, mux FLAC      │  │
@@ -60,28 +60,37 @@ session only.
 
 ## Capture path (adapted from EclipseMenu)
 
-1. `start()` allocates a bounded ring of `Frame Queue Depth` RGBA buffers (default 3) plus an FBO with an RGBA8 texture. It returns as soon as that main-thread preparation is done; the helper launch and socket handshake run on the lifecycle worker. Frames are not captured until the session reaches `Recording`.
+1. `start()` allocates a bounded ring of `Frame Queue Depth` RGBA buffers (default 3), an FBO with an RGBA8 texture, and (when `use-pbo` is on) a 3-buffer pixel-pack-buffer ring. It returns as soon as that main-thread preparation is done; the helper launch and socket handshake run on the lifecycle worker. Frames are not captured until the session reaches `Recording`.
 2. If **Record Game Audio** is enabled, `AudioCapture` attaches a pass-through custom DSP to FMOD's master channel group. It copies audio unchanged to the speakers and publishes the final stereo mix into a 16-second lock-free `AudioQueue` ring without allocating or blocking on the audio thread. The audio worker stays gated until the first real video frame is published; at that point the ring is cleared at the producer's current head, so startup pre-roll is discarded and sample 0 matches video frame 0.
 3. A `CCDirectorDelegate` replaces `updateProjection()` so the FBO render uses an inverted-Y orthographic projection; combined with `glReadPixels`' bottom-up rows, the video ends up upright.
 4. On each output frame tick (`GJBaseGameLayer::update`):
-   * reserve a free ring slot (never wait for the IPC worker),
-   * render `PlayLayer` into the FBO,
-   * `glReadPixels(..., GL_RGBA, GL_UNSIGNED_BYTE, slot)`,
-   * publish the slot.
-5. If every slot is still owned by the worker, the producer queues a tiny duplicate marker instead of capturing; the worker re-sends its latest frame from a dedicated swapped buffer with the next index. That buffer lets the worker release the ring slot immediately, so depth 1 still captures new frames whenever the worker catches up. Discards invalidate queued frames and the remembered frame with a generation counter.
+   * poll the oldest in-flight PBO with a zero-timeout `glClientWaitSync`; if it
+     completed, copy it into a free ring slot with `glGetBufferSubData` and
+     publish that slot (otherwise queue a duplicate marker),
+   * render `PlayLayer` into the FBO (a queue slot is reserved only when a
+     completed PBO is copied),
+   * `glReadPixels(..., GL_RGBA, GL_UNSIGNED_BYTE, nullptr)` with the next PBO
+     bound, insert `glFenceSync`, and `glFlush` so the GPU can work on it while
+     the game continues,
+   * the frame is collected on a later tick, so the game thread never waits for
+     `glReadPixels`.
+   The **Async PBO Readback** setting (`use-pbo`, default on) selects this path.
+   With it off, or if pack-buffer setup fails, step 4 uses the synchronous
+   `glReadPixels(..., slot)` path unchanged.
+5. If every slot is still owned by the worker, the producer queues a tiny duplicate marker instead of capturing; the worker re-sends its latest frame from a dedicated swapped buffer with the next index. That buffer lets the worker release the ring slot immediately, so depth 1 still captures new frames whenever the worker catches up. A PBO frame that is not ready by the next tick also becomes a duplicate marker. Discards invalidate queued frames, the remembered frame, and any in-flight PBOs with a generation counter.
 6. The video and audio workers own separate sockets; no ffmpeg code runs in the game process. PCM is streamed continuously with a monotonic sample index instead of being paced by video frame index, so stalls cannot cause silence padding or dropped samples after capture begins. The helper writes each contiguous chunk to `/dev/shm` and muxes by sample timing without `-shortest`. Geode logs a final `Frame handoff: sent ...` line with frame and audio counters.
 7. `LevelInfoLayer`'s small top-left **REC** button sets a pending flag then calls vanilla `onPlay()`. `PlayLayer::onEnterTransitionDidFinish()` consumes it and calls `startRecording()`, with a `GJBaseGameLayer::update()` fallback in case the scene hook runs before `PlayLayer::get()` is set. The keybind instead resets `PlayLayer` to the start then records; pressing it again stops and finalizes the session.
 8. `destroyPlayer()`/`loadFromCheckpoint()` mark a death; the following `resetLevel()` resets capture timers, requests a PCM ring clear, and asks both workers to discard the failed attempt. A shared generation is sent in the video reset payload and in the audio reset marker; the helper drops stale samples, clears its RAM buffers, restarts ffmpeg, and resumes frame/sample index 0.
-9. On stop, the video worker drains published frames and sends the final-frame marker while the audio worker drains the DSP tail and sends the audio final marker. The helper waits for both, finishes video encoding, muxes FLAC in `/dev/shm`, copies the MP4 to storage, then returns the actual final path for the in-game notice.
+9. On stop, the recorder flushes the last in-flight PBO (bounded 100 ms) while the session is still `Recording`, then the video worker drains published frames and sends the final-frame marker while the audio worker drains the DSP tail and sends the audio final marker. The helper waits for both, finishes video encoding, muxes FLAC in `/dev/shm`, copies the MP4 to storage, then returns the actual final path for the in-game notice.
 10. When `levelComplete()` fires, `endscreen-seconds` acts as a minimum delay. In the default **Delay + music end** mode, `GJBaseGameLayer::update()` polls `FMODAudioEngine::m_backgroundMusicChannel->isPlaying()` and only stops once that channel group is no longer playing. **Fixed delay** stops as soon as the delay expires. If the engine or channel group is unavailable, the mod logs one warning and falls back to the fixed delay. There is no timeout: an endless music channel keeps recording until the keybind stops it.
 
 ## Frame timing
 
-When `force-tps` is enabled, `CCScheduler::update` consumes real elapsed time in fixed `1/240` s substeps. Simply replacing `dt` with `1/240` would advance game time four times too slowly at 60 fps while FMOD audio stayed in real time; substepping raises simulation precision without slowing the preview or making the PCM ring overflow. `m_gameState.m_timeWarp` plus an accumulator gate then emits frames at the configured output FPS. High TPS and `glReadPixels` still cost CPU; TCP backpressure no longer blocks the game thread because the frame queue absorbs bursts and falls back to duplicate frames when full.
+When `force-tps` is enabled, `CCScheduler::update` consumes real elapsed time in fixed `1/240` s substeps. Simply replacing `dt` with `1/240` would advance game time four times too slowly at 60 fps while FMOD audio stayed in real time; substepping raises simulation precision without slowing the preview or making the PCM ring overflow. `m_gameState.m_timeWarp` plus an accumulator gate then emits frames at the configured output FPS. High TPS and the PBO copy still cost CPU; TCP backpressure no longer blocks the game thread because the frame queue absorbs bursts and falls back to duplicate frames when full. With PBO the synchronous readback stall is replaced by a ~0.7 ms `glGetBufferSubData` copy on the next tick.
 
 ## Threading
 
-* **Game/main thread:** hooks, FBO render, `glReadPixels`, reserving/publishing ring slots, settings snapshot, and capture teardown. Never touches a socket and never waits for helper startup or the workers.
+* **Game/main thread:** hooks, FBO render, PBO issue/poll/copy, synchronous `glReadPixels` fallback, reserving/publishing ring slots, settings snapshot, and capture teardown. Never touches a socket and never waits for helper startup or the workers (the stop-time PBO flush is bounded to 100 ms).
 * **FMOD audio thread:** calls the pass-through DSP, copies interleaved stereo PCM into the session's lock-free `AudioQueue`, and never allocates or waits on IPC.
 * **Lifecycle worker:** one owned `std::jthread` per `Recorder`. It owns spawn, both connect loops, the v9 handshake, the video send loop, and finalization; it joins the session's audio worker before returning to `Idle`.
 * **Video worker:** the lifecycle worker itself sends real or duplicate video frames on the Winsock2 video socket, handles discard controls/acks, then waits for the final status.
@@ -119,6 +128,7 @@ Rate control stays fixed at CQP. `0` is not exposed for `-global_quality` becaus
 | Audio socket error | Audio worker requests a full abort; both streams are discarded and no MP4 is published. |
 | Abort before PCM handshake | Helper watches the video socket while waiting for audio and exits silently, leaving no MP4, status, or log artifacts. |
 | Discard control fails | Helper sends a rejected ack or closes; mod stops capture and shows an error. |
+| PBO setup fails | One warning; capture falls back to synchronous `glReadPixels` for the session. The `use-pbo` setting is the manual opt-out. |
 | ffmpeg exits non-zero | Helper sends reason + ffmpeg exit code and writes diagnostic `.status.json`/`.ffmpeg.log`; mod shows an error popup with the log path. |
 | Audio mux fails | Video encode result is discarded; helper reports the mux error and no partial MP4 is stored (diagnostic files may remain). |
 | GD crashes/quits | Hooks stop the session; helper's idle timeout cleans up orphans. |
@@ -126,7 +136,7 @@ Rate control stays fixed at CQP. `0` is not exposed for `-global_quality` becaus
 
 ## Extension points
 
-* **Performance:** the bounded frame queue and `/dev/shm` video/audio buffering are in place; PBO-backed async readback is the next frame-capture optimization.
+* **Performance:** the bounded frame queue, `/dev/shm` video/audio buffering, and 3-buffer PBO readback are in place. The next optional step is Phase 3b (single render + present + `vflip`) only if measurements show the double render matters; the current main-thread cost is dominated by the ~0.7 ms PBO copy, which would need a shared-context worker to remove.
 * **Audio:** v9 makes PCM authoritative: a pass-through DSP feeds a lock-free ring, a dedicated socket carries monotonic sample-indexed chunks, and the helper muxes 32-bit FLAC by sample timing. Source-track separation is out of scope.
 * **Session abort:** leaving a level sends `kAbortFrameIndex`; the helper kills ffmpeg, deletes the `/dev/shm` buffers and exits without publishing a video or status file. This is distinct from the respawn discard, which restarts ffmpeg inside the same session.
 * **Other codecs:** would require reintroducing codec selection and protocol validation; intentionally out of scope for this prototype.

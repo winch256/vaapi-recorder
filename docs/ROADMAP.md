@@ -1,6 +1,6 @@
 # VAAPI Recorder — Ordered Roadmap
 
-Status: **Phase 2 complete**, based on v0.9.1 / protocol v9.
+Status: **Phase 3 complete**, based on v0.9.1 / protocol v9.
 
 This is the execution plan for hardening and improving the recorder. It supersedes
 the informal "next steps" list in `ARCHITECTURE.md` and `DESIGN.md`; keep those as
@@ -269,26 +269,48 @@ optimization.
 
 ### Tasks
 
-- [ ] Add a small PBO ring (2-3 buffers) around the existing FBO render.
-- [ ] Per frame: render into the FBO, issue `glReadPixels` into the next pack buffer,
+- [x] Add a small PBO ring (2-3 buffers) around the existing FBO render.
+- [x] Per frame: render into the FBO, issue `glReadPixels` into the next pack buffer,
       insert a fence (`glFenceSync`), and immediately return to the game.
-- [ ] Before issuing, poll the oldest fence with **zero timeout**
+- [x] Before issuing, poll the oldest fence with **zero timeout**
       (`glClientWaitSync(..., 0)`). If ready, map the PBO, copy into the frame-queue
       slot, and recycle it. If not ready, reserve a duplicate marker as today.
-- [ ] Start with fence polling + copy on the main thread (small, safe under Wine).
+- [x] Start with fence polling + copy on the main thread (small, safe under Wine).
       Only move the map/copy to a worker with a shared GL context if profiling shows
       the copy is still significant.
-- [ ] Keep the existing FBO double-render for this phase; keep the projection and
+- [x] Keep the existing FBO double-render for this phase; keep the projection and
       `ShaderLayer` behavior unchanged so visuals do not regress.
-- [ ] Add a hidden/opt-out setting (e.g. `use-pbo`) defaulting to on after the
+- [x] Add a hidden/opt-out setting (e.g. `use-pbo`) defaulting to on after the
       in-game matrix passes.
-- [ ] Record the Phase 0 metrics before/after: main-thread capture cost, duplicated
+- [x] Record the Phase 0 metrics before/after: main-thread capture cost, duplicated
       frames, dropped frames, and captured fps.
 - [ ] **Optional 3b:** if PBO still leaves the game thread too expensive, render the
       scene once into the FBO, present that FBO to the screen, read back bottom-up,
       and rely on `FrameFlags::FlipVertical` + ffmpeg `vflip`. This removes the
       custom projection delegate and the `ShaderLayer` flip. Gate it behind its own
       measurement and visual regression check.
+
+### Results
+
+- 3-buffer PBO ring (`use-pbo`, default on); `glReadPixels` into the pack buffer,
+  `glFenceSync`, `glFlush`, then zero-timeout `glClientWaitSync` on a later tick.
+- Completed frames are copied with `glGetBufferSubData` (measurably faster than
+  map+`memcpy` on this Mesa/Wine stack) before the next readback is issued.
+- Unready frames become duplicate markers; stale attempts are dropped by
+  generation. Normal stop flushes pending readbacks before the worker drains,
+  cancel/failure paths skip the flush.
+- Setup failure logs a warning and falls back to synchronous `glReadPixels`; the
+  setting can be turned off for a clean synchronous path.
+- Controlled 1080p/60 playtest (PBO off → on): `frame` p50 1.407 → 0.831 ms,
+  `readback` 1.407 → 0.035 ms, `pbo copy` 0.703 ms, `duplicated 0`,
+  `dropped 0`, `sent == captured`. Queue depth 1 + audio: 1 duplicate,
+  0 dropped, audio `dropped 0`. Full table in `BASELINE.md`.
+- Automated matrix passes: all 29 cases, including `pbo-readback`,
+  `pbo-disabled`, `pbo-queue1-audio`, `auto-shader` (golden-frame orientation),
+  and the queue-depth sweep. `queue-depth-1` now allows a bounded duplicate
+  because the PBO path can publish one at startup.
+- **3b not started:** the remaining main-thread cost is the ~0.7 ms PBO copy, not
+  the double render, so neither single-render nor `vflip` evidence is present yet.
 
 ### Acceptance
 

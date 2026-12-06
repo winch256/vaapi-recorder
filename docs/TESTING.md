@@ -190,6 +190,16 @@ background helper launch.
   no `/dev/shm/vaapi-recorder-*`, MP4, or status artifact from the aborted take
   remains.
 
+### PBO readback check
+
+* With **Async PBO Readback** on (default), start a take and confirm the Geode log's `Recording requested`/`Recording started` lines end with `readback PBO async`, followed later by a `PBO readback: polls ..., ready ..., not-ready ..., issues ..., copies ..., copy failures 0, no free buffer ...` line. The final `Timing` line gains a `pbo copy` p50/p95.
+* Confirm video is upright and matches the preview, including a shader level. The FBO render, projection delegate, and `ShaderLayer` flip are unchanged in this phase, so any visual regression is a blocker.
+* Enable **Log Timing Stats** and compare `readback` and `pbo copy`: `readback` should be tens of microseconds (async issue), the data movement should appear in `pbo copy`, and `frame` p50 should be lower than the synchronous path at the same settings.
+* Disable **Async PBO Readback**, record again, and confirm the log says `readback synchronous`, `pbo copy` is `0.000/0.000`, and the video still finalizes with `duplicated 0`, `dropped 0`, and clean audio.
+* Set **Frame Queue Depth** to 1 with PBO on and record at 1080p/60. Gameplay must stay responsive, video `dropped` must stay 0 for the live attempt, and audio `dropped` must stay 0 even if video `duplicated` rises.
+* Press stop while the log is still in `Recording`; confirm the last captured frame is not lost (`sent` covers `captured`) and the flush does not hang the game (the bounded wait is 100 ms).
+* Automated coverage: `./scripts/playtest/run.sh --case pbo-readback`, `--case pbo-disabled`, and `--case pbo-queue1-audio`.
+
 ### Recording behavior
 
 * Open a level's info screen and click **REC**; confirm it plays the level and `Recording started` appears in the Geode log without pressing the shortcut.

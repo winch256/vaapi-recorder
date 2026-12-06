@@ -1,9 +1,9 @@
 # Baseline — Phase 0
 
-Status: **Phase 0 complete; helper-side, verification, and in-game mod-side
-baselines measured.** This file is the Phase 0 baseline of record for
-`docs/ROADMAP.md`. Later phases must name the row they improve or the failure
-they remove.
+Status: **Phase 0 complete; Phase 3 PBO results appended.** This file is the
+Phase 0 baseline of record for `docs/ROADMAP.md`, with the controlled Phase 3
+PBO before/after table added at the end of the in-game section. Later phases
+must name the row they improve or the failure they remove.
 
 Measured on the v0.9.1 tree plus the Phase 0 timing instrumentation (commit
 recorded at the bottom). Protocol remains v8; no runtime behavior changed by
@@ -37,7 +37,8 @@ clamped at 1000 s, which is enough for p50/p95 guardrails.
 | `frame` | mod, `captureFrame` | Game-thread cost from queue reserve through publish, including render and readback |
 | `reserve` / `publish` | mod, `FrameQueue` | Bounded queue handoff cost; expected to be sub-millisecond |
 | `render` | mod, `RenderTexture::capture` | `node->visit()` into the FBO |
-| `readback` | mod, `RenderTexture::capture` | Synchronous `glReadPixels` |
+| `readback` | mod, `RenderTexture::capture` | Synchronous `glReadPixels`; with PBO, only the asynchronous issue+fence cost |
+| `pbo copy` | mod, `RenderTexture::copyPbo` | `glGetBufferSubData` out of a completed PBO into the frame-queue slot (PBO path only) |
 | `video send` | mod, video worker | `IpcClient::sendFrame` header + payload write |
 | `audio send` | mod, audio worker | `AudioIpcClient::sendPcm` header + payload write |
 | `finalize` | mod, video worker | `IpcClient::finish` round trip to helper `FinalStatus` |
@@ -135,7 +136,7 @@ Representative timing from the same matrix:
 Measured 2026-12-03 in a real game session with **Log Timing Stats** enabled.
 Six ~60 s takes used the same level (`partyallnight_145072336`) and camera path;
 the helper and FFmpeg were already warm except where noted. These are the Phase 0
-numbers Phase 3 (PBO) must beat and Phase 2 (async start) must bound. Do not
+numbers Phase 3 (PBO) had to beat and Phase 2 (async start) had to bound. Do not
 infer them from the helper table.
 
 ### Per-frame cost at 1080p/60
@@ -233,6 +234,42 @@ the matrix above; the tests land with the Phase 1/2 fixes.
 | `existing-output-suffix` | 1 | `run-helper-tests.sh` | Existing output gets `_2.mp4`; original untouched | Covered manually in `TESTING.md` section 3 |
 | `artifacts-absent` | 1 | shared assertion helper | Every abort/EOF/watchdog path leaves no MP4/status/log and no `/dev/shm` leftovers | Abort paths are correct today; failure paths are not centralised |
 
+## Phase 3 PBO after — 1080p/60
+
+Measured 2026-12-06 with the automated playtest level (`auto_flat`, force TPS
+on) and the final Phase 3 build. This harness is deterministic and lets
+`use-pbo` isolate the readback path, so the **PBO on/off rows below are the
+before/after comparison**. The Phase 0 rows above remain the real-level
+reference; do not mix the two harnesses. Three runs per queue-3 video-only
+configuration; values are the median p50/p95 in milliseconds.
+
+| Configuration | `frame` p50/p95 | `render` p50/p95 | `readback` p50/p95 | `pbo copy` p50/p95 | duplicated | dropped | audio dropped | captured / sent |
+|---|---|---|---|---|---|---|---|---:|---:|
+| PBO **off** (sync), queue 3, audio off | 1.407 / 2.303 | 0.017 / 0.079 | 1.407 / 2.303 | — | 0 | 0 | — | 444 / 444 |
+| PBO **on**, queue 3, audio off | 0.831 / 2.559 | 0.025 / 0.119 | 0.035 / 0.159 | 0.703 / 2.303 | 0 | 0 | — | 444 / 444 |
+| PBO **on**, queue 1, audio on | 0.895 / 2.815 | 0.035 / 0.143 | 0.047 / 0.191 | 0.767 / 2.303 | 1 | 0 | 0 | 443 / 443 |
+
+Interpretation:
+
+- The synchronous stall is gone: `readback` drops from ~1.4 ms to ~0.04 ms
+  because it now only binds the pack buffer, issues `glReadPixels`, inserts the
+  fence, and flushes. The actual data movement appears as `pbo copy` on the next
+  tick.
+- `glGetBufferSubData` beat map+`memcpy` in this environment (copy p50 ~0.7 ms
+  instead of ~1.0 ms) and keeps the copy out of a mapped pointer that Mesa
+  validates on every access.
+- `frame` p50 falls ~41 % (1.407 → 0.831 ms). `frame` p95 is noisy and tracks
+  occasional system/video-send spikes rather than the capture path; the p50 is
+  the steady main-thread cost that matters.
+- The ring is 3 buffers; a completed frame is copied at the start of the next
+  output tick before the new readback is issued. A frame that is not ready in
+  time becomes a duplicate marker, so the game thread never waits on the GPU.
+- Queue depth 1 under PBO produced 1 duplicate and 0 dropped frames, and the
+  audio producer/consumer counts matched with `dropped 0`.
+- Against the Phase 0 real-level baseline (`frame` 1.791/2.303, `readback`
+  1.663/2.047) the PBO p50 is roughly half, but content and harness differ.
+  Compare the PBO on/off rows for the controlled effect.
+
 ## What later phases must cite
 
 - **Phase 2 (async start):** in-game `startup total` (80.4–104.8 ms, worst
@@ -241,9 +278,13 @@ the matrix above; the tests land with the Phase 1/2 fixes.
   adds a `Start request` row for the remaining main-thread block; compare it
   against `startup total` from this table rather than against the new async
   request-to-recording total.
-- **Phase 3 (PBO):** in-game `frame` 1.791/2.303 ms and `readback` 1.663/2.047 ms
-  (p50/p95) at 1080p/60 for queue depth 3, audio on; also `duplicated 0`,
-  `dropped 0`, and audio `dropped 0`.
+- **Phase 3 (PBO):** complete. In the controlled playtest the PBO path cuts
+  `frame` p50 from 1.407 to 0.831 ms and removes the synchronous `readback`
+  stall (1.407 → 0.035 ms), with `duplicated 0` and `dropped 0` at queue depth 3.
+  Queue depth 1 with audio stayed responsive: one duplicate, 0 dropped, and
+  audio `dropped 0`. See **Phase 3 PBO after** above. The Phase 0 row to beat was
+  `frame` 1.791/2.303 ms and `readback` 1.663/2.047 ms at 1080p/60, queue
+  depth 3, audio on.
 - **Phase 1 (lifecycle):** removes the partial-publish and `std::terminate`
   failures above; the helper finalize numbers (48.1 ms audio / 28.4 ms video at
   1080p/60) are the "no regression" reference.

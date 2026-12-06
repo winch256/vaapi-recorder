@@ -1,0 +1,38 @@
+{
+  "id": "pbo-readback",
+  "level": { "embedded": "auto_flat" },
+  "record": {
+    "audio": false,
+    "usePbo": true,
+    "fps": 60,
+    "quality": 20,
+    "asyncDepth": 4,
+    "bDepth": 1,
+    "gop": 120,
+    "queueDepth": 3,
+    "forceTps": true,
+    "tiles": "0x0",
+    "endscreenSeconds": 1.0,
+    "autoStopOnMusic": false,
+    "debugTiming": true
+  },
+  "actions": [],
+  "end": { "mode": "onLevelComplete" },
+  "timeoutSeconds": 120,
+  "_verify": {
+    "outcome": "completed",
+    "audio": false,
+    "fps": 60,
+    "requireCompletedLevel": true,
+    "notificationTexts": ["Recording saved:"],
+    "notificationIcons": ["success"],
+    "requireStatus": true,
+    "requireFrameHandoff": true,
+    "frameHandoff": { "maxDropped": 0, "maxDuplicated": 0 },
+    "discards": 0,
+    "minDurationSeconds": 3.0,
+    "maxDurationSeconds": 30.0,
+    "logMarkers": ["readback PBO async"],
+    "forbidLogMarkers": ["PBO readback setup failed"]
+  }
+}

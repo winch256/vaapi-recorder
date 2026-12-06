@@ -31,6 +31,6 @@ regression harness.
 
 - **AMD 1080p AV1 padding:** coded `1920x1082`, displayed `1920x1080` via `clap`; Nautilus may still show coded size.
 - **Music-end signal:** uses background music channel `isPlaying()`. It captures the tail while the song plays, but does not wait for the completion fanfare if music already ended.
-- **Force TPS cost:** real-time-correct, but `glReadPixels`/extra simulation can still hurt performance.
+- **Force TPS cost:** real-time-correct, but the PBO copy/`glReadPixels` fallback and extra simulation can still hurt performance.
 - **Old Wine helper-start crash:** one pre-probe session ended after `Launching helper` with no diagnostic lines; not reproduced since probe removal. Investigate only if it recurs.
 - **A/V drift from missing render frames:** understood and intentionally deferred; do not implement duplicate-frame audio-clock compensation unless requested.

@@ -40,6 +40,9 @@ struct RecorderSettings : StreamSettings {
     uint32_t queueDepth = 3;
     bool audioEnabled = true;
     bool debugTiming = false;
+    // Opt-out for the asynchronous pixel-pack-buffer readback path. When false
+    // (or when PBO setup fails) capture falls back to synchronous glReadPixels.
+    bool usePbo = true;
     // Cached with the session so per-frame hooks never query Mod settings.
     double endscreenSeconds = 3.4;
     bool autoStopOnMusic = false;
@@ -74,6 +77,9 @@ public:
     /// sets slot to kDuplicate after queueing a duplicate marker.
     bool reserve(size_t& slot, uint64_t& generation);
     void publish(size_t slot, uint64_t generation);
+    /// Queues a duplicate marker directly. Used by the PBO path when the oldest
+    /// readback has not completed and the last published frame should be resent.
+    void publishDuplicate();
     void release(size_t slot);
 
     WaitResult wait(Message& out);
@@ -154,7 +160,8 @@ private:
     void runVideoWorker(std::shared_ptr<Session> session);
     void audioWorker(std::shared_ptr<Session> session);
     void finishSessionState(std::shared_ptr<Session> const& session);
-    void teardownCapture();
+    void teardownCapture(bool flushPending);
+    void flushPendingFrames();
     void reportError(std::string const& error);
     void reportCompletion(bool ok, std::string message, std::string path);
     void reportStarted();

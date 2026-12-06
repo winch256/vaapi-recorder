@@ -26,18 +26,18 @@ Use the small **REC** button at the top-left of a level's info screen to start p
 
 ## Current behavior
 
-* **Capture/encoding:** Records the game's real framebuffer through an FBO + `glReadPixels`, encodes AV1 with VAAPI (`av1_vaapi`) through a native helper launched by Wine `start /unix`, and copies the finalized MP4 from `/dev/shm` to storage only after ffmpeg succeeds.
+* **Capture/encoding:** Records the game's real framebuffer through an FBO, with a 3-buffer PBO ring that issues `glReadPixels` asynchronously and copies the completed frame on the next tick (synchronous `glReadPixels` remains an opt-out fallback). The frames are encoded as AV1 with VAAPI (`av1_vaapi`) through a native helper launched by Wine `start /unix`, and the finalized MP4 is copied from `/dev/shm` to storage only after ffmpeg succeeds.
 * **Audio:** Optional FMOD master-mix capture is on by default. PCM is tapped by a pass-through DSP into a lock-free ring, streamed on a dedicated socket with monotonic sample indices, and muxed as lossless 32-bit FLAC. Audio is the clock; video may duplicate frames when encoding falls behind, but PCM is not padded, resampled, or frame-paced.
 * **Start/stop:** Level-menu **REC** arms recording, restart-and-record/stop keybind controls in-level recording, deaths/respawns discard the failed attempt and continue, exiting a level aborts the whole session, and output files never overwrite existing recordings (`_2`, `_3`, ...). Starting is asynchronous: the game thread only prepares capture and shows "Starting recording..." while a lifecycle worker launches the helper and completes the handshake. Starting again while a take is starting, recording, or finalizing is refused rather than overlapping.
 * **Automatic stop:** Default **Delay + music end** waits for `endscreen-seconds`, then for GD's background music channel to stop. **Fixed delay** restores the old delay-only behavior. The music wait has no timeout; the keybind is the manual escape hatch. Per-frame timing/visual settings are snapshotted at session start, so changes apply to the next recording.
-* **Settings:** AV1 CQP (`-global_quality`, 1-51), async depth, B-frame depth, keyframe interval, optional tile layout, frame queue depth, force-TPS, hide-preview, record-audio, and opt-in timing logs. Output resolution always matches the game framebuffer.
+* **Settings:** AV1 CQP (`-global_quality`, 1-51), async depth, B-frame depth, keyframe interval, optional tile layout, frame queue depth, async PBO readback, force-TPS, hide-preview, record-audio, and opt-in timing logs. Output resolution always matches the game framebuffer.
 
 ## Known limitations
 
 * **AMD VAAPI AV1 coded size:** This stack pads 1080p to a coded `1920x1082`. Nautilus may report `1920x1082`; the helper writes a `clap` atom so FFmpeg/VLC display `1920x1080`.
 * **Music-end mode tracks music, not effects:** The level-complete fanfare is an effect. If the level song is still playing, music-end mode captures the tail naturally; if the song already ended, auto-stop falls back to the end-screen delay.
 * **FLAC in MP4:** ffmpeg/VLC handle it, but some older players may not.
-* **Force TPS cost:** It uses fixed 240 Hz real-time substeps, so speed stays correct, but `glReadPixels` plus extra simulation can still reduce performance. Disable it or lower frame queue depth if needed.
+* **Force TPS cost:** It uses fixed 240 Hz real-time substeps, so speed stays correct, but the PBO copy plus extra simulation can still reduce performance. Disable it, disable **Async PBO Readback**, or lower frame queue depth if needed.
 * **Paths:** Helper and output paths may contain spaces and shell metacharacters; the mod passes them through a generated `Z:\tmp` bootstrap script rather than the `start /unix` command line. Very long paths are still limited by the sandbox filesystem.
 * **Windows/Wine only:** The mod is a Geode Windows DLL; the helper is a native Linux ELF inside the Bottles sandbox.
 

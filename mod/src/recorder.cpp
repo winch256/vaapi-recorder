@@ -9,6 +9,7 @@
 #include <Geode/utils/general.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <thread>
 
@@ -76,9 +77,13 @@ struct Recorder::Session {
     // Phase 0 timing. Disabled unless the debug timing setting is on, so the
     // production path only pays a relaxed atomic load per recorded stage.
     bool timingEnabled = false;
+    // True when the session actually uses the PBO readback path. A requested
+    // PBO setup that fails leaves this false and capture uses glReadPixels.
+    bool pboActive = false;
     DurationHistogram reserve;
     DurationHistogram render;
     DurationHistogram readback;
+    DurationHistogram pboCopy;
     DurationHistogram publish;
     DurationHistogram socketSend;
     DurationHistogram audioSocketSend;
@@ -93,6 +98,15 @@ struct Recorder::Session {
     double startupSetupMs = -1.0;
     double startupTotalMs = -1.0;
     std::atomic<double> firstFrameMs{-1.0};
+
+    // PBO path diagnostics, main-thread only.
+    uint64_t pboPolls = 0;
+    uint64_t pboReady = 0;
+    uint64_t pboNotReady = 0;
+    uint64_t pboIssues = 0;
+    uint64_t pboCopies = 0;
+    uint64_t pboCopyFailures = 0;
+    uint64_t pboNoFree = 0;
 };
 
 void FrameQueue::reset(size_t depth, size_t frameSize) {
@@ -151,6 +165,13 @@ void FrameQueue::publish(size_t slot, uint64_t generation) {
         return;
     }
     m_ready.push_back({slot, false, generation});
+    m_notEmpty.notify_one();
+}
+
+void FrameQueue::publishDuplicate() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_stopping) return;
+    m_ready.push_back({kDuplicate, true, m_generation.load(std::memory_order_acquire)});
     m_notEmpty.notify_one();
 }
 
@@ -229,7 +250,7 @@ class Recorder::RenderTexture {
 public:
     RenderTexture(uint32_t width, uint32_t height) : m_width(width), m_height(height) {}
 
-    void begin() {
+    void begin(bool usePbo) {
         glGetIntegerv(GL_FRAMEBUFFER_BINDING, &m_oldFBO);
 
         constexpr int bitsPerPixel = 32;
@@ -258,17 +279,32 @@ public:
 
         glBindRenderbuffer(GL_RENDERBUFFER, m_oldRBO);
         glBindFramebuffer(GL_FRAMEBUFFER, m_oldFBO);
+
+        if (usePbo) m_pboActive = createPboRing();
     }
 
-    void end() const {
+    void end() {
+        destroyPboRing();
         if (m_texture) glDeleteTextures(1, &m_texture);
         if (m_fbo) glDeleteFramebuffers(1, &m_fbo);
+        m_texture = 0;
+        m_fbo = 0;
+    }
+
+    bool pboActive() const { return m_pboActive; }
+
+    int acquirePbo() {
+        if (!m_pboActive) return -1;
+        for (size_t i = 0; i < kPboCount; ++i) {
+            if (!m_pbo[i].pending) return static_cast<int>(i);
+        }
+        return -1;
     }
 
     void capture(cocos2d::CCNode* node, uint8_t* buffer, size_t bufferSize,
                  DurationHistogram* renderTiming = nullptr,
                  DurationHistogram* readbackTiming = nullptr) {
-        if (!node || !buffer || bufferSize < static_cast<size_t>(m_width) * m_height * 4) return;
+        if (!node || !buffer || bufferSize < frameBytes()) return;
 
         glViewport(0, 0, m_width, m_height);
         glGetIntegerv(GL_FRAMEBUFFER_BINDING, &m_oldFBO);
@@ -290,13 +326,211 @@ public:
         director->setViewport();
     }
 
+    /// Renders into the FBO and starts an asynchronous readback into `slot`.
+    /// The fence is polled with zero timeout on a later tick so the game thread
+    /// never waits for the GPU.
+    void renderAndIssuePbo(cocos2d::CCNode* node, int slot, uint64_t generation,
+                           DurationHistogram* renderTiming = nullptr,
+                           DurationHistogram* readbackTiming = nullptr) {
+        if (!m_pboActive || slot < 0 || slot >= static_cast<int>(kPboCount) || !node) return;
+
+        auto& pbo = m_pbo[static_cast<size_t>(slot)];
+        glViewport(0, 0, m_width, m_height);
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &m_oldFBO);
+        glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
+
+        auto renderBegin = renderTiming ? Clock::now() : Clock::time_point{};
+        auto director = cocos2d::CCDirector::sharedDirector();
+        director->setProjection(cocos2d::kCCDirectorProjectionCustom);
+        node->visit();
+        director->setProjection(cocos2d::kCCDirectorProjection2D);
+        if (renderTiming) renderTiming->record(Clock::now() - renderBegin);
+
+        GLint oldPbo = 0;
+        glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &oldPbo);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo.buffer);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        auto readbackBegin = readbackTiming ? Clock::now() : Clock::time_point{};
+        glReadPixels(0, 0, m_width, m_height, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        pbo.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (!pbo.fence) {
+            // Fence creation can fail under an out-of-memory/GL error. Finish
+            // once so the mapped data is valid and the ring keeps working.
+            glFinish();
+        } else {
+            // Submit the readback now. Wine's command stream is not guaranteed
+            // to flush the pack operation before the next game tick otherwise.
+            glFlush();
+        }
+        if (readbackTiming) readbackTiming->record(Clock::now() - readbackBegin);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, oldPbo);
+
+        pbo.pending = true;
+        pbo.generation = generation;
+        pbo.sequence = ++m_pboSequence;
+
+        glBindFramebuffer(GL_FRAMEBUFFER, m_oldFBO);
+        director->setViewport();
+    }
+
+    /// Returns the index of the oldest completed frame for `generation`, or -1.
+    /// `maxWait` is normally zero, which polls without blocking. Stale frames
+    /// from a discarded attempt are recycled as soon as their fence completes.
+    int pollPbo(uint64_t generation, std::chrono::nanoseconds maxWait) {
+        if (!m_pboActive) return -1;
+        const auto deadline = Clock::now() + maxWait;
+        for (;;) {
+            int oldest = -1;
+            uint64_t oldestSequence = 0;
+            for (size_t i = 0; i < kPboCount; ++i) {
+                if (!m_pbo[i].pending) continue;
+                if (oldest < 0 || m_pbo[i].sequence < oldestSequence) {
+                    oldest = static_cast<int>(i);
+                    oldestSequence = m_pbo[i].sequence;
+                }
+            }
+            if (oldest < 0) return -1;
+
+            auto& pbo = m_pbo[static_cast<size_t>(oldest)];
+            GLenum status = GL_ALREADY_SIGNALED;
+            if (pbo.fence) {
+                auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    deadline - Clock::now()).count();
+                if (maxWait.count() <= 0 || remaining < 0) remaining = 0;
+                // Flush the command stream even when polling with a zero
+                // timeout. Under Wine the fence is not guaranteed to have been
+                // submitted by the time the next game tick polls it otherwise.
+                const GLbitfield flags = GL_SYNC_FLUSH_COMMANDS_BIT;
+                status = glClientWaitSync(pbo.fence, flags,
+                                          static_cast<GLuint64>(remaining));
+            }
+            if (status == GL_TIMEOUT_EXPIRED) return -1;
+            if (status == GL_WAIT_FAILED) {
+                recyclePbo(pbo);
+                return -1;
+            }
+
+            if (pbo.generation != generation) {
+                recyclePbo(pbo);
+                continue;
+            }
+            return oldest;
+        }
+    }
+
+    /// Copies a completed PBO into the queue slot and recycles it.
+    /// glGetBufferSubData is used instead of map+memcpy: on Mesa/Wine it copies
+    /// straight out of the pack buffer and measured materially faster in the
+    /// 1080p playtest (p50 copy ~0.7 ms instead of ~1.0 ms).
+    bool copyPbo(int slot, uint8_t* buffer, size_t bufferSize,
+                 DurationHistogram* copyTiming = nullptr) {
+        if (!m_pboActive || slot < 0 || slot >= static_cast<int>(kPboCount)) return false;
+        auto& pbo = m_pbo[static_cast<size_t>(slot)];
+        if (!pbo.pending) return false;
+
+        const size_t bytes = frameBytes();
+        bool ok = false;
+        if (buffer && bufferSize >= bytes) {
+            GLint oldPbo = 0;
+            glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &oldPbo);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo.buffer);
+            auto copyBegin = copyTiming ? Clock::now() : Clock::time_point{};
+            glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0,
+                               static_cast<GLsizeiptr>(bytes), buffer);
+            GLenum error = glGetError();
+            ok = error == GL_NO_ERROR;
+            if (!ok && m_copyFailureLogs < 3) {
+                geode::log::warn("PBO copy failed (GL error {:#x})",
+                                 static_cast<unsigned>(error));
+                ++m_copyFailureLogs;
+            }
+            if (copyTiming) copyTiming->record(Clock::now() - copyBegin);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, oldPbo);
+        }
+        recyclePbo(pbo);
+        return ok;
+    }
+
+    void dropPbo(int slot) {
+        if (slot < 0 || slot >= static_cast<int>(kPboCount)) return;
+        recyclePbo(m_pbo[static_cast<size_t>(slot)]);
+    }
+
 private:
+    static constexpr size_t kPboCount = 3;
+
+    struct PboSlot {
+        GLuint buffer = 0;
+        GLsync fence = nullptr;
+        uint64_t generation = 0;
+        uint64_t sequence = 0;
+        bool pending = false;
+    };
+
+    size_t frameBytes() const {
+        return static_cast<size_t>(m_width) * m_height * 4u;
+    }
+
+    bool createPboRing() {
+        // Clear stale errors so setup only reports failures caused here.
+        while (glGetError() != GL_NO_ERROR) {}
+        auto version = reinterpret_cast<char const*>(glGetString(GL_VERSION));
+        auto renderer = reinterpret_cast<char const*>(glGetString(GL_RENDERER));
+        geode::log::debug("PBO setup: GL_VERSION={} GL_RENDERER={} pboExtension={}",
+                         version ? version : "?",
+                         renderer ? renderer : "?",
+                         static_cast<bool>(GLEW_ARB_pixel_buffer_object ||
+                                           GLEW_EXT_pixel_buffer_object));
+        GLint oldPbo = 0;
+        glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &oldPbo);
+        for (auto& pbo : m_pbo) {
+            glGenBuffers(1, &pbo.buffer);
+            if (!pbo.buffer) {
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, oldPbo);
+                destroyPboRing();
+                return false;
+            }
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo.buffer);
+            glBufferData(GL_PIXEL_PACK_BUFFER,
+                         static_cast<GLsizeiptr>(frameBytes()), nullptr, GL_STREAM_READ);
+        }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, oldPbo);
+        if (glGetError() != GL_NO_ERROR) {
+            destroyPboRing();
+            return false;
+        }
+        return true;
+    }
+
+    void destroyPboRing() {
+        for (auto& pbo : m_pbo) {
+            if (pbo.fence) glDeleteSync(pbo.fence);
+            if (pbo.buffer) glDeleteBuffers(1, &pbo.buffer);
+            pbo = {};
+        }
+        m_pboActive = false;
+    }
+
+    void recyclePbo(PboSlot& pbo) {
+        // Keep the GL buffer handle; only clear the per-capture state so the
+        // slot can be reused. destroyPboRing() is the one that deletes buffers.
+        if (pbo.fence) glDeleteSync(pbo.fence);
+        pbo.fence = nullptr;
+        pbo.generation = 0;
+        pbo.sequence = 0;
+        pbo.pending = false;
+    }
+
     uint32_t m_width;
     uint32_t m_height;
     GLuint m_fbo = 0;
     GLuint m_texture = 0;
     GLint m_oldFBO = 0;
     GLint m_oldRBO = 0;
+    std::array<PboSlot, kPboCount> m_pbo{};
+    uint64_t m_pboSequence = 0;
+    bool m_pboActive = false;
+    int m_copyFailureLogs = 0;
 };
 
 Recorder::Recorder() {
@@ -416,12 +650,21 @@ void Recorder::logFrameStats(Session const& session, uint32_t sent) const {
         session.audio.peakPendingFrames(),
         session.audio.droppedFrames());
 
+    if (session.pboActive) {
+        geode::log::info(
+            "PBO readback: polls {}, ready {}, not-ready {}, issues {}, copies {}, "
+            "copy failures {}, no free buffer {}",
+            session.pboPolls, session.pboReady, session.pboNotReady, session.pboIssues,
+            session.pboCopies, session.pboCopyFailures, session.pboNoFree);
+    }
+
     if (!session.timingEnabled) return;
 
     auto frame = session.frameTotal.summary();
     auto reserve = session.reserve.summary();
     auto render = session.render.summary();
     auto readback = session.readback.summary();
+    auto pboCopy = session.pboCopy.summary();
     auto publish = session.publish.summary();
     auto send = session.socketSend.summary();
     auto audioSend = session.audioSocketSend.summary();
@@ -430,11 +673,12 @@ void Recorder::logFrameStats(Session const& session, uint32_t sent) const {
     geode::log::info(
         "Timing p50/p95 ms: frame {:.3f}/{:.3f} (max {:.3f}, n={}), "
         "reserve {:.3f}/{:.3f}, render {:.3f}/{:.3f}, "
-        "readback {:.3f}/{:.3f}, publish {:.3f}/{:.3f}, "
+        "readback {:.3f}/{:.3f}, pbo copy {:.3f}/{:.3f}, publish {:.3f}/{:.3f}, "
         "video send {:.3f}/{:.3f}, audio send {:.3f}/{:.3f}",
         frame.p50Ms, frame.p95Ms, frame.maxMs, frame.count,
         reserve.p50Ms, reserve.p95Ms, render.p50Ms, render.p95Ms,
-        readback.p50Ms, readback.p95Ms, publish.p50Ms, publish.p95Ms,
+        readback.p50Ms, readback.p95Ms, pboCopy.p50Ms, pboCopy.p95Ms,
+        publish.p50Ms, publish.p95Ms,
         send.p50Ms, send.p95Ms, audioSend.p50Ms, audioSend.p95Ms);
     geode::log::info(
         "Timing startup: request {:.2f} ms, total {:.2f} ms (audio {:.2f}, spawn {:.2f}, "
@@ -495,6 +739,7 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
     session->reserve.setEnabled(session->timingEnabled);
     session->render.setEnabled(session->timingEnabled);
     session->readback.setEnabled(session->timingEnabled);
+    session->pboCopy.setEnabled(session->timingEnabled);
     session->publish.setEnabled(session->timingEnabled);
     session->socketSend.setEnabled(session->timingEnabled);
     session->audioSocketSend.setEnabled(session->timingEnabled);
@@ -527,7 +772,11 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
     m_session = session;
     m_renderTexture = std::make_unique<RenderTexture>(
         session->settings.width, session->settings.height);
-    m_renderTexture->begin();
+    m_renderTexture->begin(session->settings.usePbo);
+    session->pboActive = m_renderTexture->pboActive();
+    if (session->settings.usePbo && !session->pboActive) {
+        geode::log::warn("PBO readback setup failed; using synchronous glReadPixels");
+    }
 
     auto director = cocos2d::CCDirector::sharedDirector();
     m_oldProjectionDelegate = director->m_pProjectionDelegate;
@@ -537,7 +786,7 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
 
     geode::log::info(
         "Recording requested: {}x{}@{} -> {} (AV1 CQP {}, async_depth {}, b_depth {}, gop {}, "
-        "tiles {}x{}, frame queue {}, audio {})",
+        "tiles {}x{}, frame queue {}, audio {}, readback {})",
         session->settings.width, session->settings.height, session->settings.fps,
         session->settings.output, session->settings.quality, session->settings.asyncDepth,
         session->settings.bDepth, session->settings.gop, session->settings.tileColumns,
@@ -545,7 +794,8 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
         session->settings.audioSampleRate
             ? std::to_string(session->settings.audioSampleRate) + " Hz/" +
                   std::to_string(session->settings.audioChannels) + " ch"
-            : "disabled");
+            : "disabled",
+        session->pboActive ? "PBO async" : "synchronous");
 
     // The game-thread cost of a start request. Everything after this point is
     // spawn/connect/handshake on the lifecycle worker.
@@ -563,7 +813,11 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
     return true;
 }
 
-void Recorder::teardownCapture() {
+void Recorder::teardownCapture(bool flushPending) {
+    // Flush the last in-flight PBO(s) before stopping the queue so a normal
+    // stop does not lose the final frame. Cancel/failure paths skip this.
+    if (flushPending) flushPendingFrames();
+
     // Stop new PCM from entering the ring, but leave already buffered samples
     // for the audio worker to drain. Audio is no longer paced by video frames.
     AudioCapture::get().stop();
@@ -587,13 +841,65 @@ void Recorder::teardownCapture() {
     director->setProjection(cocos2d::kCCDirectorProjection2D);
 }
 
+void Recorder::flushPendingFrames() {
+    auto session = m_session;
+    if (!session || !m_renderTexture || !m_renderTexture->pboActive()) return;
+
+    // Bounded wait so a wedged GPU cannot hang the stop keybind. Normal
+    // readbacks complete in well under a frame, so this is almost always empty.
+    const auto deadline = Clock::now() + std::chrono::milliseconds(100);
+    for (;;) {
+        auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            deadline - Clock::now());
+        if (remaining.count() < 0) break;
+
+        const int pbo = m_renderTexture->pollPbo(session->queue.generation(), remaining);
+        if (pbo < 0) break;
+
+        size_t slot = FrameQueue::kDuplicate;
+        uint64_t generation = 0;
+        if (!session->queue.reserve(slot, generation)) {
+            m_renderTexture->dropPbo(pbo);
+            break;
+        }
+        if (slot == FrameQueue::kDuplicate) {
+            // reserve() already queued the duplicate marker.
+            m_renderTexture->dropPbo(pbo);
+            session->duplicated.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+
+        bool copied = m_renderTexture->copyPbo(
+            pbo, session->queue.data(slot), session->queue.size(),
+            session->timingEnabled ? &session->pboCopy : nullptr);
+        if (copied) {
+            session->queue.publish(slot, generation);
+            session->captured.fetch_add(1, std::memory_order_relaxed);
+            if (session->timingEnabled) {
+                double expectedFirstFrame = -1.0;
+                session->firstFrameMs.compare_exchange_strong(
+                    expectedFirstFrame, elapsedMs(session->startBegin),
+                    std::memory_order_relaxed);
+            }
+        } else {
+            session->queue.release(slot);
+        }
+    }
+}
+
 bool Recorder::stop() {
+    // Harvest the last in-flight PBO frame while the state still reads Recording
+    // so the video worker is still draining the queue. teardownCapture() also
+    // flushes as a backstop, but by then the worker may already have left its
+    // loop, which would strand the final frame.
+    flushPendingFrames();
+
     RecorderState expected = RecorderState::Recording;
     if (!m_state.compare_exchange_strong(expected, RecorderState::Finalizing,
                                          std::memory_order_acq_rel)) {
         return false;
     }
-    teardownCapture();
+    teardownCapture(true);
     if (m_session) m_session->cleanupDone.store(true, std::memory_order_release);
     geode::log::info("Recording stopped; helper is finalizing the file.");
     return true;
@@ -621,7 +927,7 @@ bool Recorder::cancel() {
             continue;
         }
 
-        teardownCapture();
+        teardownCapture(false);
         if (session) session->cleanupDone.store(true, std::memory_order_release);
         geode::log::info(current == RecorderState::Starting
             ? "Recording start cancelled; no footage will be written."
@@ -637,7 +943,7 @@ void Recorder::finishSessionState(std::shared_ptr<Session> const& session) {
     geode::queueInMainThread([this, session] {
         if (m_session == session) {
             if (!session->cleanupDone.exchange(true, std::memory_order_acq_rel)) {
-                teardownCapture();
+                teardownCapture(false);
             }
             m_session.reset();
         }
@@ -753,7 +1059,7 @@ void Recorder::runSession(std::shared_ptr<Session> session) {
     session->startupTotalMs = elapsedMs(session->startBegin);
     geode::log::info(
         "Recording started: {}x{}@{} -> {} (AV1 CQP {}, async_depth {}, b_depth {}, gop {}, "
-        "tiles {}x{}, frame queue {}, audio {})",
+        "tiles {}x{}, frame queue {}, audio {}, readback {})",
         session->settings.width, session->settings.height, session->settings.fps,
         session->settings.output, session->settings.quality, session->settings.asyncDepth,
         session->settings.bDepth, session->settings.gop, session->settings.tileColumns,
@@ -761,7 +1067,8 @@ void Recorder::runSession(std::shared_ptr<Session> session) {
         session->settings.audioSampleRate
             ? std::to_string(session->settings.audioSampleRate) + " Hz/" +
                   std::to_string(session->settings.audioChannels) + " ch"
-            : "disabled");
+            : "disabled",
+        session->pboActive ? "PBO async" : "synchronous");
     if (session->timingEnabled) {
         geode::log::info(
             "Startup timing: request {:.2f} ms, total {:.2f} ms (audio {:.2f}, spawn {:.2f}, "
@@ -800,19 +1107,112 @@ void Recorder::captureFrame(cocos2d::CCNode* node) {
     auto session = m_session;
     if (!session || !isRecording()) return;
 
-    const auto frameBegin = session->timingEnabled ? Clock::now() : Clock::time_point{};
+    const bool timing = session->timingEnabled;
+    const auto frameBegin = timing ? Clock::now() : Clock::time_point{};
+
+    auto alignAudio = [&] {
+        // Align PCM to the first real frame. Helper startup and the loopback
+        // handshake can produce a few hundred ms of audio before any picture
+        // exists; sending it would make the muxed audio trail the video. With
+        // PBO this runs when frame 0 is issued, not when its copy is published
+        // on the next tick, so sample 0 still matches video frame 0.
+        if (!session->audioGateOpen.exchange(true, std::memory_order_acq_rel)) {
+            session->audio.clear();
+            geode::log::debug("Audio aligned to frame 0 at sample {}",
+                              session->audio.producedFrames());
+        }
+    };
+
+    auto markCaptured = [&] {
+        session->captured.fetch_add(1, std::memory_order_relaxed);
+        if (timing) {
+            double expectedFirstFrame = -1.0;
+            session->firstFrameMs.compare_exchange_strong(
+                expectedFirstFrame, elapsedMs(session->startBegin),
+                std::memory_order_relaxed);
+        }
+    };
+
+    if (m_renderTexture && m_renderTexture->pboActive()) {
+        const uint64_t generation = session->queue.generation();
+
+        // Before starting a new readback, harvest the oldest completed one.
+        // Zero timeout: a frame that is not ready becomes a duplicate marker,
+        // exactly like the full synchronous queue today.
+        const int ready = m_renderTexture->pollPbo(generation, std::chrono::nanoseconds{0});
+        ++session->pboPolls;
+        if (ready >= 0) {
+            ++session->pboReady;
+            size_t slot = FrameQueue::kDuplicate;
+            uint64_t slotGeneration = 0;
+            const auto reserveBegin = timing ? Clock::now() : Clock::time_point{};
+            const bool reserved = session->queue.reserve(slot, slotGeneration);
+            if (timing) session->reserve.record(Clock::now() - reserveBegin);
+            if (!reserved) {
+                m_renderTexture->dropPbo(ready);
+                return;
+            }
+
+            if (slot == FrameQueue::kDuplicate) {
+                // reserve() queued the duplicate marker because the queue is full.
+                m_renderTexture->dropPbo(ready);
+                session->duplicated.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                const auto copyBegin = timing ? Clock::now() : Clock::time_point{};
+                const bool copied = m_renderTexture->copyPbo(
+                    ready, session->queue.data(slot), session->queue.size(),
+                    timing ? &session->pboCopy : nullptr);
+                if (copied) {
+                    ++session->pboCopies;
+                    const auto publishBegin = timing ? Clock::now() : Clock::time_point{};
+                    session->queue.publish(slot, slotGeneration);
+                    if (timing) session->publish.record(Clock::now() - publishBegin);
+                    markCaptured();
+                } else {
+                    ++session->pboCopyFailures;
+                    session->queue.release(slot);
+                }
+            }
+        } else if (session->queue.hasLastFrame()) {
+            ++session->pboNotReady;
+            // The previous readback is still in flight; keep output paced with
+            // the worker's retained last frame instead of blocking the game.
+            session->queue.publishDuplicate();
+            session->duplicated.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            ++session->pboNotReady;
+        }
+
+        const int pbo = m_renderTexture->acquirePbo();
+        if (pbo >= 0 && node) {
+            ++session->pboIssues;
+            // Capture the current picture into the next pack buffer. The fence
+            // is checked on a later tick, so nothing here waits for the GPU.
+            m_renderTexture->renderAndIssuePbo(
+                node, pbo, session->queue.generation(),
+                timing ? &session->render : nullptr,
+                timing ? &session->readback : nullptr);
+            alignAudio();
+        } else if (pbo < 0) {
+            ++session->pboNoFree;
+        }
+
+        if (timing) session->frameTotal.record(Clock::now() - frameBegin);
+        return;
+    }
+
     size_t slot = FrameQueue::kDuplicate;
     uint64_t generation = 0;
-    const auto reserveBegin = session->timingEnabled ? Clock::now() : Clock::time_point{};
+    const auto reserveBegin = timing ? Clock::now() : Clock::time_point{};
     const bool reserved = session->queue.reserve(slot, generation);
-    if (session->timingEnabled) {
+    if (timing) {
         session->reserve.record(Clock::now() - reserveBegin);
     }
     if (!reserved) return;
 
     if (slot == FrameQueue::kDuplicate) {
         session->duplicated.fetch_add(1, std::memory_order_relaxed);
-        if (session->timingEnabled) {
+        if (timing) {
             session->frameTotal.record(Clock::now() - frameBegin);
         }
         return;
@@ -824,31 +1224,18 @@ void Recorder::captureFrame(cocos2d::CCNode* node) {
     if (m_renderTexture) {
         m_renderTexture->capture(
             node, session->queue.data(slot), session->queue.size(),
-            session->timingEnabled ? &session->render : nullptr,
-            session->timingEnabled ? &session->readback : nullptr);
+            timing ? &session->render : nullptr,
+            timing ? &session->readback : nullptr);
     }
-    const auto publishBegin = session->timingEnabled ? Clock::now() : Clock::time_point{};
+    const auto publishBegin = timing ? Clock::now() : Clock::time_point{};
     session->queue.publish(slot, generation);
-    if (session->timingEnabled) {
+    if (timing) {
         session->publish.record(Clock::now() - publishBegin);
     }
 
-    // Align PCM to the first real frame. Helper startup and the loopback
-    // handshake can produce a few hundred ms of audio before any picture
-    // exists; sending it would make the muxed audio trail the video.
-    if (!session->audioGateOpen.exchange(true, std::memory_order_acq_rel)) {
-        session->audio.clear();
-        geode::log::debug("Audio aligned to frame 0 at sample {}",
-                          session->audio.producedFrames());
-    }
-    session->captured.fetch_add(1, std::memory_order_relaxed);
-    if (session->timingEnabled) {
-        double expectedFirstFrame = -1.0;
-        session->firstFrameMs.compare_exchange_strong(
-            expectedFirstFrame, elapsedMs(session->startBegin),
-            std::memory_order_relaxed);
-        session->frameTotal.record(Clock::now() - frameBegin);
-    }
+    alignAudio();
+    markCaptured();
+    if (timing) session->frameTotal.record(Clock::now() - frameBegin);
 }
 
 void Recorder::audioWorker(std::shared_ptr<Session> session) {

@@ -279,6 +279,7 @@ RecorderSettings buildRecorderSettings(GJGameLevel* level, SessionOverrides cons
     settings.flags = protocol::FrameFlags::None;
     settings.audioEnabled = overrides.audioEnabled.value_or(boolSetting("record-audio"));
     settings.debugTiming = overrides.debugTiming.value_or(boolSetting("debug-timing"));
+    settings.usePbo = overrides.usePbo.value_or(boolSetting("use-pbo"));
     // Snapshot the per-frame auto-stop/visual settings with the session. The
     // game hooks then read these without touching Mod storage every frame.
     settings.endscreenSeconds = std::clamp(
