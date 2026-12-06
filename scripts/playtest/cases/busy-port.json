@@ -18,7 +18,6 @@
   "actions": [],
   "end": { "mode": "onLevelComplete" },
   "timeoutSeconds": 120,
-  "expect": "error",
   "_verify": {
     "ok": false,
     "outcome": "error",

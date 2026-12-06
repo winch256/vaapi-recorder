@@ -1,0 +1,35 @@
+{
+  "id": "stop-after-seconds",
+  "level": { "embedded": "auto_flat" },
+  "record": {
+    "audio": true,
+    "fps": 60,
+    "quality": 20,
+    "asyncDepth": 4,
+    "bDepth": 1,
+    "gop": 120,
+    "queueDepth": 3,
+    "forceTps": true,
+    "tiles": "0x0",
+    "endscreenSeconds": 1.0,
+    "autoStopOnMusic": false
+  },
+  "actions": [],
+  "end": { "mode": "stopAfterSeconds", "seconds": 1.5 },
+  "timeoutSeconds": 120,
+  "_verify": {
+    "outcome": "stopped",
+    "reason": "stopAfterSeconds",
+    "audio": true,
+    "fps": 60,
+    "requireCompletedLevel": false,
+    "requireStatus": true,
+    "discards": 0,
+    "minDurationSeconds": 0.8,
+    "maxDurationSeconds": 3.0,
+    "expectedStatusFrames": 90,
+    "statusFrameTolerance": 5,
+    "logMarkers": ["PLAYTEST stopping reason=stopAfterSeconds"],
+    "forbidLogMarkers": ["PLAYTEST level_complete"]
+  }
+}

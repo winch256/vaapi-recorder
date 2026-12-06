@@ -15,19 +15,21 @@
     "autoStopOnMusic": false
   },
   "actions": [],
-  "end": { "mode": "onLevelComplete" },
+  "end": { "mode": "recorderStop" },
   "timeoutSeconds": 120,
-  "expect": "success",
   "_verify": {
     "outcome": "completed",
+    "reason": "recordingComplete",
     "audio": true,
     "fps": 60,
     "requireCompletedLevel": true,
     "requireStatus": true,
     "discards": 0,
     "fixedDelaySeconds": 0.5,
+    "fixedDelayFromHandoff": true,
     "minDurationSeconds": 3.0,
     "maxDurationSeconds": 30.0,
-    "logMarkers": ["PLAYTEST stopping reason=onLevelComplete"]
+    "logMarkers": ["PLAYTEST level_complete", "Auto-stop at"],
+    "forbidLogMarkers": ["PLAYTEST stopping reason=onLevelComplete"]
   }
 }

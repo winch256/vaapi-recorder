@@ -22,7 +22,6 @@
   "actions": [],
   "end": { "mode": "onLevelComplete" },
   "timeoutSeconds": 120,
-  "expect": "noArtifacts",
   "_verify": {
     "report": "absent",
     "audio": true,

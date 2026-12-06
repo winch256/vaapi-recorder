@@ -546,6 +546,9 @@ class $modify(GameLayerHook, GJBaseGameLayer) {
                     if (autoStopOnMusic) {
                         log::info("Auto-stop at {:.2f}s after level end: background music stopped",
                                   g_afterEndTimer);
+                    } else {
+                        log::info("Auto-stop at {:.2f}s after level end: fixed delay",
+                                  g_afterEndTimer);
                     }
                     stopRecording();
                     GJBaseGameLayer::update(dt);

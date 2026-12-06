@@ -1,0 +1,35 @@
+{
+  "id": "stop-after-frames",
+  "level": { "embedded": "auto_flat" },
+  "record": {
+    "audio": true,
+    "fps": 60,
+    "quality": 20,
+    "asyncDepth": 4,
+    "bDepth": 1,
+    "gop": 120,
+    "queueDepth": 3,
+    "forceTps": true,
+    "tiles": "0x0",
+    "endscreenSeconds": 1.0,
+    "autoStopOnMusic": false
+  },
+  "actions": [],
+  "end": { "mode": "stopAfterFrames", "frames": 150 },
+  "timeoutSeconds": 120,
+  "_verify": {
+    "outcome": "stopped",
+    "reason": "stopAfterFrames",
+    "audio": true,
+    "fps": 60,
+    "requireCompletedLevel": false,
+    "requireStatus": true,
+    "discards": 0,
+    "minDurationSeconds": 1.5,
+    "maxDurationSeconds": 4.5,
+    "expectedStatusFrames": 150,
+    "statusFrameTolerance": 5,
+    "logMarkers": ["PLAYTEST stopping reason=stopAfterFrames"],
+    "forbidLogMarkers": ["PLAYTEST level_complete"]
+  }
+}

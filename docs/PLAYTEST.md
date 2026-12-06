@@ -236,7 +236,6 @@ Suggested job fields:
 | `end.delayFrames` | Frames to keep recording after the last respawn in `onDeath` mode |
 | `soak.cycles` / `soak.frames` | Repeat the case N times, stopping each take after `frames` frames |
 | `timeoutSeconds` | Harness-side safety timeout |
-| `expect` | Optional high-level expectation for the runner (e.g. `success`, `noArtifacts`) |
 
 ### Report file
 
@@ -348,8 +347,14 @@ Commands:
 ./scripts/playtest/run.sh --case flat-audio
 ./scripts/playtest/run.sh --case flat-video
 ./scripts/playtest/run.sh --matrix
-./scripts/playtest/run.sh --case flat-audio --keep-artifacts
+./scripts/playtest/run.sh --case auto-shader
 ```
+
+`run.sh` defaults to the dedicated `Geometry Dash Auto Testing` bottle
+(`Geometry-Dash-Auto-Testing`). Override it with `PLAYTEST_BOTTLE_NAME` /
+`PLAYTEST_BOTTLE_PATH` (or `BOTTLE_NAME` / `BOTTLE_PATH`) when the test bottle
+has a different name. `--build` and `--install` use the same selected bottle.
+Running against the normal `Geometry-Dash` bottle is allowed but logs a warning.
 
 Each run writes evidence under `$OUTPUT_DIR/playtest-<stamp>-<case>/`:
 the recording, `.status.json`, `.ffmpeg.log`, `geode.log`, a copy of the
@@ -366,8 +371,11 @@ Stage 1 cases:
 Stage 2 cases:
 
 * `death-discard` — `auto_death`, stop `delayFrames` after the first respawn;
-  exactly one discard and one surviving attempt.
-* `multi-discard` — `auto_death`, stop after three respawns; three discards.
+  exactly one discard and one surviving attempt. The verifier also parses the
+  helper's `discarding attempt after N frames` line and requires the final MP4
+  to contain fewer frames than were discarded.
+* `multi-discard` — `auto_death`, stop after three respawns; three discards,
+  each proven to drop more frames than the surviving take.
 * `manual-restart` — `auto_flat`, `restart` at frame 120; recording continues
   and no discard is logged.
 * `quit-abort` — `auto_flat`, `quit` at frame 120; no recording artifacts.
@@ -381,10 +389,18 @@ Stage 3 cases:
 * `flat-30fps` / `flat-120fps` — same level and settings at 30/120 FPS; duration
   and frame counts stay consistent.
 * `force-tps-on` / `force-tps-off` — forced-TPS on/off; simulation timings and
-  captured frame counts stay consistent.
+  captured frame counts stay consistent. The matrix also compares the two
+  runs' final frame counts and durations directly.
 * `queue-depth-1` / `queue-depth-8` — minimum and maximum frame queue depth; no
-  crash, sane dropped/duplicated counters.
-* `complete-fixed` — finalize with the fixed end-of-level delay path.
+  crash, with `Frame handoff` counters asserting captured frames are sent and
+  dropped/duplicated counters stay at zero.
+* `stop-after-frames` / `stop-after-seconds` — successful early stop through the
+  frame-count and game-time end modes; final status frame count must match the
+  requested target.
+* `complete-fixed` — finalize through the recorder's own fixed end-of-level
+  delay path (`end.mode: recorderStop`, `autoStopOnMusic: false`), not a harness
+  stop. The verifier compares the actual final frame count against the
+  `PLAYTEST level_complete` frame.
 * `complete-music` — finalize through the real music-end auto-stop branch
   (`musicStopAfterSeconds`).
 * `start-stop-soak` — 10 start/stop cycles, each 30 frames; `_2`…`_10` suffix
@@ -434,12 +450,15 @@ supports `outcome` (string or list), `audio`, `fps`, `artifacts`
 (`present`/`absent`/`error`), `report` (`present`/`absent`), `errorContains`,
 `requireCompletedLevel`, `requireStatus`, `requireRecordingStart`,
 `requireFrameHandoff`, `requireHelperLog`, `requireHelperFinished`,
-`requireHelperAbort`, `discards`, `minDiscards`, `reason`,
-`minDurationSeconds`, `maxDurationSeconds`, `soakCycles`, `forceTps`,
-`queueDepth`, `fixedDelaySeconds`, `logMarkers`, `forbidLogMarkers`,
-`logMarkerCounts`, `omitLogMarkers`, `helperLogMarkers`,
+`requireHelperAbort`, `discards`, `minDiscards`, `discardDropsFrames`,
+`reason`, `minDurationSeconds`, `maxDurationSeconds`, `soakCycles`, `forceTps`,
+`queueDepth`, `frameHandoff`, `fixedDelaySeconds`, `fixedDelayFromHandoff`,
+`expectedStatusFrames`, `statusFrameTolerance`, `logMarkers`,
+`forbidLogMarkers`, `logMarkerCounts`, `omitLogMarkers`, `helperLogMarkers`,
 `forbidHelperLogMarkers`, `helperDiscardLogs`, `forbidHelperDiscardLog`,
-`existingOutput`, `emptyOutputPath`, and `requireFfmpegLog`.
+`existingOutput`, `emptyOutputPath`, and `requireFfmpegLog`. Matrix runs also
+compare the `force-tps-on` and `force-tps-off` runs' final frame counts and
+durations.
 
 Common checks for every case:
 
@@ -506,16 +525,18 @@ empty and the helper writes no sidecar. The harness records the path in
 | `flat-video` | `auto_flat` | complete, audio off | success, AV1 only |
 | `flat-30fps` | `auto_flat` | complete, 30 FPS | frame count/duration |
 | `flat-120fps` | `auto_flat` | complete, 120 FPS | frame count/duration |
-| `force-tps-on` | `auto_flat` | complete, force-TPS | duration/counters |
-| `force-tps-off` | `auto_flat` | complete, no force-TPS | duration/counters |
-| `queue-depth-1` | `auto_flat` | complete, queue depth 1 | no crash, frame counters sane |
+| `force-tps-on` | `auto_flat` | complete, force-TPS | duration/counters + cross-run match |
+| `force-tps-off` | `auto_flat` | complete, no force-TPS | duration/counters + cross-run match |
+| `queue-depth-1` | `auto_flat` | complete, queue depth 1 | no crash, handoff counters |
 | `queue-depth-8` | `auto_flat` | complete, queue depth 8 | same |
-| `death-discard` | `auto_death` | stop after respawn | discard line, final MP4, no partial |
+| `stop-after-frames` | `auto_flat` | stop after 150 frames | reason, final frame count |
+| `stop-after-seconds` | `auto_flat` | stop after 1.5 s | reason, final frame count |
+| `death-discard` | `auto_death` | stop after respawn | discard line, dropped-frame proof, final MP4 |
 | `multi-discard` | `auto_death` | stop after several respawns | multiple discard lines, one surviving attempt |
 | `manual-restart` | `auto_flat` | restart mid-recording | recording continues, no discard |
 | `quit-abort` | `auto_flat` | quit while recording | no artifacts |
 | `abort-mid-recording` | `auto_flat` | abort end mode | no artifacts, helper abort log |
-| `complete-fixed` | `auto_flat` | complete, fixed delay | stop timing |
+| `complete-fixed` | `auto_flat` | complete, recorder fixed delay | actual stop timing |
 | `complete-music` | `auto_flat` | complete, music-end | waiting line, music stop, stop after music |
 | `existing-suffix` | `auto_flat` | run twice | `_2.mp4`, original hash unchanged |
 | `bad-helper-path` | `auto_flat` | invalid helper path | error, no crash, no MP4 |
@@ -584,6 +605,21 @@ trigger and a tolerance for AV1 encode variation.
   the REC button.
 * [x] Keep screenshots/vision optional and post-hoc, not in the pass/fail loop.
 
+### Stage 5 — Hardening (implemented)
+
+* `complete-fixed` now uses `end.mode: recorderStop` with
+  `autoStopOnMusic: false`, so the production fixed-delay auto-stop finalizes
+  the take instead of the harness. The log distinguishes fixed-delay and
+  music-end auto-stops.
+* Death cases parse the helper's discarded-frame count and require the final
+  MP4 to be shorter than the discarded attempt.
+* Queue-depth cases assert `Frame handoff` capture/send/drop/duplicate counters.
+* Matrix runs compare the force-TPS on/off frame counts and durations.
+* Successful `stopAfterFrames` and `stopAfterSeconds` cases cover the remaining
+  end modes.
+* Removed the unused `expect` job field and the no-op `--keep-artifacts` flag.
+* `run.sh` defaults to the dedicated test bottle.
+
 ## Risks and mitigations
 
 | Risk | Mitigation |
@@ -609,8 +645,11 @@ trigger and a tolerance for AV1 encode variation.
   the real REC/keybind paths are unchanged and share the same settings snapshot.
 * **Build/install ownership:** the runner supports optional `--build --install`;
   otherwise it requires an installed playtest build and verifies the marker.
-* **Bottle isolation:** the runner uses the configured bottle and refuses to
-  start when Geometry Dash is already running.
+* **Bottle isolation:** `run.sh` defaults to the dedicated
+  `Geometry Dash Auto Testing` / `Geometry-Dash-Auto-Testing` bottle; explicit
+  `PLAYTEST_BOTTLE_*` or `BOTTLE_*` variables override it. The runner warns
+  when pointed at the normal bottle and refuses to start when Geometry Dash is
+  already running.
 * **Death detection:** hook `PlayerObject::playerDestroyed`, not
   `PlayLayer::destroyPlayer`, which also fires for non-fatal collisions.
 * **Helper logging:** opt-in `--log PATH` sidecar threaded through

@@ -17,7 +17,6 @@
   "actions": [],
   "end": { "mode": "onDeath", "deaths": 3, "delayFrames": 30 },
   "timeoutSeconds": 120,
-  "expect": "success",
   "_verify": {
     "outcome": "stopped",
     "audio": true,
@@ -26,6 +25,7 @@
     "requireStatus": true,
     "discards": 3,
     "helperDiscardLogs": 3,
+    "discardDropsFrames": true,
     "minDurationSeconds": 0.2,
     "maxDurationSeconds": 2.0,
     "logMarkers": ["PLAYTEST death", "PLAYTEST respawn"]

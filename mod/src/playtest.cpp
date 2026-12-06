@@ -77,7 +77,6 @@ struct Job {
     int soakCycles = 0;
     uint64_t soakFrames = 0;
     double timeoutSeconds = 120.0;
-    std::string expect;
 };
 
 struct State {
@@ -449,7 +448,6 @@ bool parseJob(std::string const& text, Job& job, std::string& error) {
     }
 
     job.id = jsonString(root, "id", "unnamed");
-    job.expect = jsonString(root, "expect", "");
     g_state.viaRecordButton = jsonString(root, "launch", "") == "recordButton";
     job.timeoutSeconds = jsonDouble(root, "timeoutSeconds", 120.0);
 

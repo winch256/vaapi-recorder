@@ -237,6 +237,10 @@ def run_script(relative: str, extra_env: dict[str, str] | None = None) -> None:
 
 
 def preflight(args) -> None:
+    log(f"bottle: {BOTTLE_NAME} ({BOTTLE_PREFIX})")
+    if BOTTLE_PREFIX.name == "Geometry-Dash":
+        log("warning: this is the normal bottle; set PLAYTEST_BOTTLE_PATH or "
+            "BOTTLE_PATH to use the dedicated test bottle")
     if args.build:
         run_script("container/build-mod.sh", {"VAAPI_PLAYTEST": "1"})
         run_script("container/build-helper.sh")
@@ -673,6 +677,7 @@ def verify(
     expected_ok = bool(verify_cfg.get("ok", True))
     artifact_mode = verify_cfg.get("artifacts", "present")
     report_mode = verify_cfg.get("report", "present")
+    output_status = None
 
     if report_mode == "present":
         checks.add("report present", report is not None)
@@ -871,8 +876,18 @@ def verify(
         if match:
             complete_frame = int(match.group(1))
             stop_frame = int(match.group(2))
+            if verify_cfg.get("fixedDelayFromHandoff"):
+                # `stopFrame` is the harness's predicted frame. For the real
+                # recorder auto-stop path, compare the actual frames handed to
+                # the encoder instead.
+                handoff = re.search(r"Frame handoff: sent (\d+)", log_text)
+                checks.add("log has frame handoff for timing", handoff is not None)
+                actual_frames = (
+                    int(handoff.group(1)) - complete_frame if handoff else -1
+                )
+            else:
+                actual_frames = stop_frame - complete_frame
             expected_frames = float(verify_cfg["fixedDelaySeconds"]) * expected_fps
-            actual_frames = stop_frame - complete_frame
             tolerance = max(2.0, expected_frames * 0.1)
             checks.add(
                 "fixed delay timing",
@@ -881,6 +896,33 @@ def verify(
             )
     if verify_cfg.get("requireFrameHandoff", artifact_mode == "present"):
         checks.add("log has frame handoff", "Frame handoff: sent " in log_text)
+    handoff_cfg = verify_cfg.get("frameHandoff")
+    if handoff_cfg:
+        handoff = re.search(
+            r"Frame handoff: sent (\d+) \(captured (\d+), duplicated (\d+), "
+            r"dropped (\d+)\)",
+            log_text,
+        )
+        checks.add("log has frame handoff counters", handoff is not None)
+        if handoff:
+            sent, captured, duplicated, dropped = map(int, handoff.groups())
+            checks.add(
+                "frame handoff sent covers captured",
+                sent >= captured,
+                f"sent={sent} captured={captured}",
+            )
+            max_dropped = int(handoff_cfg.get("maxDropped", 0))
+            checks.add(
+                "frame handoff dropped within limit",
+                dropped <= max_dropped,
+                f"dropped={dropped} limit={max_dropped}",
+            )
+            max_duplicated = int(handoff_cfg.get("maxDuplicated", 0))
+            checks.add(
+                "frame handoff duplicated within limit",
+                duplicated <= max_duplicated,
+                f"duplicated={duplicated} limit={max_duplicated}",
+            )
     if expected_ok:
         checks.add("log has no recorder error", "Recorder error:" not in log_text)
         checks.add("log has no recorder failure", "Recorder failed:" not in log_text)
@@ -1014,14 +1056,24 @@ def verify(
             status_path = Path(str(output) + ".status.json")
             checks.add("status file exists", status_path.is_file(), str(status_path))
             if status_path.is_file() and verify_cfg.get("requireStatus", True):
-                status = parse_status(status_path)
-                checks.add("status parses", status is not None)
-                if status is not None:
-                    checks.add("status ok", status.get("ok") is True, str(status.get("reason", "")))
-                    checks.add("status ffmpeg exit 0", status.get("ffmpeg_exit") == 0,
-                               str(status.get("ffmpeg_exit")))
-                    frames = int(status.get("frames", 0))
+                output_status = parse_status(status_path)
+                checks.add("status parses", output_status is not None)
+                if output_status is not None:
+                    checks.add("status ok", output_status.get("ok") is True,
+                               str(output_status.get("reason", "")))
+                    checks.add("status ffmpeg exit 0",
+                               output_status.get("ffmpeg_exit") == 0,
+                               str(output_status.get("ffmpeg_exit")))
+                    frames = int(output_status.get("frames", 0))
                     checks.add("status has frames", frames > 0, str(frames))
+                    if "expectedStatusFrames" in verify_cfg:
+                        target = int(verify_cfg["expectedStatusFrames"])
+                        tolerance = float(verify_cfg.get("statusFrameTolerance", 5))
+                        checks.add(
+                            "status frames match requested stop",
+                            abs(frames - target) <= tolerance,
+                            f"expected {target}±{tolerance:g}, got {frames}",
+                        )
                     expected_frames = duration * expected_fps
                     checks.add(
                         "status frames match duration",
@@ -1064,6 +1116,28 @@ def verify(
                     "helper log discard count",
                     found == int(expected_discard_logs),
                     f"expected {expected_discard_logs}, found {found}",
+                )
+            if verify_cfg.get("discardDropsFrames"):
+                discarded = [
+                    int(value)
+                    for value in re.findall(
+                        r"discarding attempt after (\d+) frames", helper_text
+                    )
+                ]
+                final_frames = (
+                    int(output_status.get("frames", 0)) if output_status else None
+                )
+                checks.add(
+                    "helper discard log reports frame counts",
+                    bool(discarded),
+                    str(discarded),
+                )
+                checks.add(
+                    "discard removed pre-death frames",
+                    bool(discarded) and final_frames is not None
+                    and max(discarded) > final_frames,
+                    f"discarded={discarded[-1] if discarded else None} "
+                    f"final={final_frames}",
                 )
             if verify_cfg.get("forbidHelperDiscardLog"):
                 checks.add(
@@ -1198,12 +1272,75 @@ def run_case(case_name: str, args) -> dict:
         for item in failed:
             log(f"  - {item['name']}: {item['detail']}")
 
-    if not args.keep_artifacts and ok:
-        # Keep the result directory: it is useful evidence and the recording is
-        # the primary artifact. The flag only suppresses extra build copies.
-        pass
-
     return result
+
+
+def result_output(result: dict) -> Path | None:
+    report = result.get("report") or {}
+    path = report.get("outputPath")
+    return Path(path) if path else None
+
+
+def result_status(result: dict) -> dict | None:
+    output = result_output(result)
+    if output is None:
+        return None
+    return parse_status(Path(str(output) + ".status.json"))
+
+
+def result_duration(result: dict) -> float | None:
+    output = result_output(result)
+    if output is None or not output.is_file():
+        return None
+    probe = ffprobe(output)
+    if probe is None:
+        return None
+    try:
+        return float(probe.get("format", {}).get("duration", 0.0))
+    except (TypeError, ValueError):
+        return None
+
+
+def matrix_cross_checks(results: list[dict]) -> list[dict]:
+    """Checks that need two cases from the same matrix run."""
+    by_name = {item.get("case"): item for item in results}
+    checks: list[dict] = []
+
+    def add(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        log(("PASS " if ok else "FAIL ") + name + (f": {detail}" if detail else ""))
+
+    on = by_name.get("force-tps-on") or {}
+    off = by_name.get("force-tps-off") or {}
+    on_status = result_status(on)
+    off_status = result_status(off)
+    on_frames = int(on_status.get("frames", 0)) if on_status else None
+    off_frames = int(off_status.get("frames", 0)) if off_status else None
+    frame_ok = (
+        on_frames is not None
+        and off_frames is not None
+        and abs(on_frames - off_frames) <= max(5, int(max(on_frames, off_frames) * 0.05))
+    )
+    add(
+        "force-TPS frame count consistency",
+        frame_ok,
+        f"on={on_frames} off={off_frames}",
+    )
+    on_duration = result_duration(on)
+    off_duration = result_duration(off)
+    duration_ok = (
+        on_duration is not None
+        and off_duration is not None
+        and abs(on_duration - off_duration) <= max(0.25, max(on_duration, off_duration) * 0.05)
+    )
+    add(
+        "force-TPS duration consistency",
+        duration_ok,
+        f"on={on_duration:.3f}s off={off_duration:.3f}s"
+        if on_duration is not None and off_duration is not None
+        else f"on={on_duration} off={off_duration}",
+    )
+    return checks
 
 
 def main() -> int:
@@ -1214,7 +1351,6 @@ def main() -> int:
     selection.add_argument("--list", action="store_true", help="list case names")
     parser.add_argument("--build", action="store_true", help="build mod/helper with playtest enabled")
     parser.add_argument("--install", action="store_true", help="install the built artifacts")
-    parser.add_argument("--keep-artifacts", action="store_true", help="keep extra artifacts")
     parser.add_argument("--timeout", type=float, default=None, help="host timeout in seconds")
     args = parser.parse_args()
 
@@ -1242,10 +1378,13 @@ def main() -> int:
             results.append({"case": name, "ok": False, "error": repr(exc)})
 
     if args.matrix:
+        cross_checks = matrix_cross_checks(results)
         summary = {
-            "ok": all(item.get("ok") for item in results),
+            "ok": all(item.get("ok") for item in results)
+            and all(item.get("ok") for item in cross_checks),
             "finishedAt": iso_now(),
             "cases": results,
+            "matrixChecks": cross_checks,
         }
         summary_path = OUTPUT_DIR / f"playtest-matrix-{stamp()}.json"
         summary_path.write_text(json.dumps(summary, indent=2) + "\n")

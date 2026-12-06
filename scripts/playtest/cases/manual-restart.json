@@ -19,7 +19,6 @@
   ],
   "end": { "mode": "onLevelComplete" },
   "timeoutSeconds": 120,
-  "expect": "success",
   "_verify": {
     "outcome": "completed",
     "audio": true,

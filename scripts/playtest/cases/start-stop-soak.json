@@ -18,7 +18,6 @@
   "actions": [],
   "end": { "mode": "onLevelComplete" },
   "timeoutSeconds": 240,
-  "expect": "success",
   "_verify": {
     "outcome": "completed",
     "reason": "soakComplete",
