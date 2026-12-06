@@ -896,6 +896,28 @@ def verify(
             )
     if verify_cfg.get("requireFrameHandoff", artifact_mode == "present"):
         checks.add("log has frame handoff", "Frame handoff: sent " in log_text)
+    if "maxStartRequestMs" in verify_cfg:
+        m = re.search(r"Start request: ([0-9.]+) ms on the main thread", log_text)
+        checks.add("log has start request timing", m is not None)
+        if m:
+            ms = float(m.group(1))
+            checks.add(
+                "start request under limit",
+                ms < float(verify_cfg["maxStartRequestMs"]),
+                f"{ms:.2f} ms < {float(verify_cfg['maxStartRequestMs']):.2f} ms",
+            )
+    if verify_cfg.get("requireOverlapProbe"):
+        # Report fields come from the harness; log confirms probe ran.
+        checks.add("log has overlap probe", "PLAYTEST overlap_probe" in log_text)
+        if report is not None:
+            checks.add("overlap probe done", report.get("overlapProbeDone") is True,
+                       str(report.get("overlapProbeDone")))
+            checks.add("overlap probe rejected", report.get("overlapProbeRejected") is True,
+                       f"error={report.get('overlapProbeError')}")
+            err = str(report.get("overlapProbeError", ""))
+            checks.add("overlap probe reports busy/finalizing",
+                       ("finalizing" in err.lower() or "busy" in err.lower() or "starting" in err.lower()),
+                       err[:200])
     handoff_cfg = verify_cfg.get("frameHandoff")
     if handoff_cfg:
         handoff = re.search(

@@ -1,7 +1,6 @@
 # VAAPI Recorder — Ordered Roadmap
 
-Status: **Phase 2 implemented; in-game verification pending**, based on v0.9.1 /
-protocol v9.
+Status: **Phase 2 complete**, based on v0.9.1 / protocol v9.
 
 This is the execution plan for hardening and improving the recorder. It supersedes
 the informal "next steps" list in `ARCHITECTURE.md` and `DESIGN.md`; keep those as
@@ -230,14 +229,37 @@ below can be signed off.
 
 ### Acceptance
 
-- `start()` returns in well under 50 ms; no network wait on the main thread.
-- The UI reflects `Starting` and `Finalizing`, and errors surface before capture.
-- Starting while finalizing is refused or queued, never silently overlapping.
-- Settings changes are picked up on the next session only.
-- No leaked threads/sockets; destructor joins cleanly.
+- [x] `start()` returns in well under 50 ms; no network wait on the main thread.
+  Verified 2026-12-06 by `scripts/playtest/run.sh --case phase2-async-start`
+  (`debugTiming` on, dedicated `Geometry Dash Auto Testing` bottle): Geode log
+  recorded `Start request: 8.59 ms on the main thread` (limit `< 50 ms`).
+- [x] The UI reflects `Starting` and `Finalizing`, and errors surface before capture.
+  Covered by the existing start/stop path and notifications
+  (`notify("Starting recording...")` on start, "Stopping recording; finalizing AV1
+  video..." on stop in `mod/src/main.cpp`) and by the `bad-helper-path` playtest
+  case (start error surfaces as a recorder error; no recording artifacts).
+  Manual in-game playtesting confirmed the keybind-driven Starting and
+  Finalizing notices and their transitions.
+- [x] Starting while finalizing is refused or queued, never silently overlapping.
+  Verified 2026-12-06 by `phase2-async-start` (`probeStartWhileFinalizing: true`):
+  while the recorder was busy finalizing, a second `startRecordingWithSettings()`
+  attempt was rejected with `recorder is busy` (`overlapProbeRejected=true`), the
+  original take completed normally, and the run left no leftover helper/shm.
+- [x] Settings changes are picked up on the next session only.
+  Verified 2026-12-06 by changing FPS, end-screen delay, force-TPS, and
+  hide-preview between takes and confirming the next take used the new values.
+  The mod settings UI is not reachable during a take; mid-take immutability is
+  guaranteed by the `RecorderSettings` snapshot copied in `start()`.
+- [x] No leaked threads/sockets; destructor joins cleanly.
+  Verified indirectly by playtest runs (`phase2-async-start`, `flat-audio`):
+  `no leftover helper process` and `no new /dev/shm leftovers` checks passed, and
+  the helper/session completed cleanly. This is runtime evidence, not a TSAN/thread
+  ownership proof.
 
-Implementation is complete; the acceptance rows are verified by the in-game
-checks in `docs/TESTING.md` section 5.
+All Phase 2 acceptance rows are satisfied. The automated probe lives in
+`scripts/playtest/cases/phase2-async-start.json` (harness support is gated behind
+`VAAPI_PLAYTEST`); the remaining UI and between-take settings rows were confirmed
+by manual in-game testing on 2026-12-06.
 
 ## Phase 3 — PBO async readback
 

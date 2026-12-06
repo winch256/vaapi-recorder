@@ -77,6 +77,7 @@ struct Job {
     int soakCycles = 0;
     uint64_t soakFrames = 0;
     double timeoutSeconds = 120.0;
+    bool probeStartWhileFinalizing = false;
 };
 
 struct State {
@@ -121,6 +122,9 @@ struct State {
     std::vector<UiControlRect> levelInfoControls;
     bool viaRecordButton = false;
     bool recordButtonRequestConsumed = false;
+    bool overlapProbeDone = false;
+    bool overlapProbeRejected = false;
+    std::string overlapProbeError;
 };
 
 State g_state;
@@ -260,6 +264,9 @@ void writeReport() {
         {"error", g_state.error},
         {"ui", ui},
         {"notifications", notificationList},
+        {"overlapProbeDone", g_state.overlapProbeDone},
+        {"overlapProbeRejected", g_state.overlapProbeRejected},
+        {"overlapProbeError", g_state.overlapProbeError},
     });
 
     std::ofstream out(kReportPath, std::ios::binary | std::ios::trunc);
@@ -558,6 +565,7 @@ bool parseJob(std::string const& text, Job& job, std::string& error) {
         error = "soak.frames must be positive when soak.cycles is set";
         return false;
     }
+    job.probeStartWhileFinalizing = jsonBool(root, "probeStartWhileFinalizing", false);
     return true;
 }
 
@@ -751,6 +759,20 @@ void onGameUpdate(float) {
         return;
     }
 
+    if (g_state.stopping && g_state.job.probeStartWhileFinalizing && !g_state.overlapProbeDone) {
+        if (Recorder::get().isBusy()) {
+            std::string probeError;
+            auto started = startRecordingWithSettings(g_state.settings, probeError);
+            g_state.overlapProbeDone = true;
+            g_state.overlapProbeRejected = !started;
+            g_state.overlapProbeError = probeError;
+            geode::log::info("PLAYTEST overlap_probe started={} error={}", started, probeError);
+            if (started) {
+                // Unexpected: stop the accidental recording so cleanup can proceed.
+                stopRecordingForPlaytest(true);
+            }
+        }
+    }
     if (!g_state.started || g_state.stopping) return;
     if (g_state.job.timeoutSeconds <= 0.0) return;
     auto elapsed = std::chrono::duration<double>(
