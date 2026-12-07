@@ -1,10 +1,10 @@
 # VAAPI Recorder — Design Notes
 
-Concise design notes: goals, key decisions, status, and risks. For the wire protocol, see `PROTOCOL.md`; for runtime internals, see `ARCHITECTURE.md`; for verification, see `TESTING.md`; for the ordered execution plan, see `ROADMAP.md`.
+Concise design notes: goals, key decisions, status, and risks. For the wire protocol, see `PROTOCOL.md`; for runtime internals, see `ARCHITECTURE.md`; for verification, see `TESTING.md`.
 
 ## Status
 
-**v0.9.1 / protocol v9.** Roadmap Phases 0-3 are complete: helper commit semantics/watchdog, async session start, and PBO async readback. Audio-first capture, RAM buffering, discard/abort controls, AV1 VAAPI encoding, and auto-stop modes are in place. A deterministic in-game playtest harness covers the main matrix; manual visual/audio feel checks still matter.
+**v0.9.1 / protocol v9.** Helper commit semantics/watchdog, async session start, and PBO async readback are complete. Audio-first capture, RAM buffering, discard/abort controls, AV1 VAAPI encoding, and auto-stop modes are in place. A deterministic in-game playtest harness covers the main matrix; manual visual/audio feel checks still matter.
 
 ## Goal
 

@@ -1,15 +1,12 @@
-# Baseline — Phase 0 record
+# Baseline
 
-Status: **Phase 0 baseline established; later phase measurements appended.** This file is the
-Phase 0 baseline of record for `docs/ROADMAP.md`, with controlled Phase 3 PBO
-before/after results and the Phase 3b decision appended later. Later phases
-must name the row they improve or the failure they remove.
+Status: **Baseline established; later measurements appended.** This file is the baseline of record for the VAAPI Recorder, with controlled PBO before/after results and the performance decision appended later.
 
-The initial baseline was measured on the v0.9.1 tree plus the Phase 0 timing
-instrumentation (commit recorded at the bottom). Phase 0 itself changed no
-runtime behavior; the PBO numbers were recorded after Phase 3 landed. The
+The initial baseline was measured on the v0.9.1 tree plus the timing
+instrumentation (commit recorded at the bottom). The baseline itself changed no
+runtime behavior; the PBO numbers were recorded after the PBO change landed. The
 in-game rows were collected from Geode logs (2026-12-03 baseline, 2026-12-04/06
-Phase 3); the helper rows use the Flatpak sandbox.
+PBO); the helper rows use the Flatpak sandbox.
 
 ## What was added
 
@@ -27,7 +24,7 @@ Phase 3); the helper rows use the Flatpak sandbox.
   copy, finalize, and total wall time.
 - `scripts/run-helper-tests.sh`: runs the existing protocol matrix with fresh
   output paths and asserts success, abort artifacts, invalid-setting rejection,
-  and `/dev/shm` cleanup. Phase 1 extended it with the failure cases below.
+  and `/dev/shm` cleanup. Later work extended it with the failure cases below.
 
 Timing is disabled by default. The disabled path costs one relaxed atomic load
 per recorded stage. Histograms use 256 log buckets (~12.5 % resolution) and are
@@ -60,7 +57,7 @@ it, while the game is paced at 60 fps and pays render/readback on the game
 thread.
 
 With `debug-timing` on, `frame` includes the small histogram lock/record overhead
-for the other stages. The same overhead is present before and after a phase, so
+for the other stages. The same overhead is present before and after a change, so
 before/after comparisons remain fair; absolute p50 values are slightly
 conservative.
 
@@ -73,7 +70,7 @@ conservative.
 | Mesa / OpenGL | Mesa 26.2.7, OpenGL 4.6 |
 | Bottles | Flatpak 1.18.6, `com.usebottles.bottles` 67.7, bottle `Geometry-Dash` |
 | Encoder | FFmpeg 7.1.3 inside the Bottles sandbox, `av1_vaapi` on `/dev/dri/renderD128` |
-| Mod/helper | v0.9.1 + Phase 0 instrumentation (protocol v8 at baseline) |
+| Mod/helper | v0.9.1 + baseline instrumentation (protocol v9 at baseline) |
 | Test input | `scripts/helper-selftest.py`, 120 frames, 48 kHz stereo sine |
 
 The checked-in runner defaults to running `helper/bin` directly. Those host runs
@@ -139,8 +136,8 @@ Representative timing from the same matrix:
 
 Measured 2026-12-03 in a real game session with **Log Timing Stats** enabled.
 Six ~60 s takes used the same level (`partyallnight_145072336`) and camera path;
-the helper and FFmpeg were already warm except where noted. These are the Phase 0
-numbers Phase 3 (PBO) had to beat and Phase 2 (async start) had to bound. Do not
+the helper and FFmpeg were already warm except where noted. These are the baseline
+numbers the PBO and async-start work had to beat. Do not
 infer them from the helper table.
 
 ### Per-frame cost at 1080p/60
@@ -204,7 +201,7 @@ A separate deliberate cold-start take in a second game session (queue 3 / audio
 on, started 5 s after launch) measured 95.86 ms total (audio 1.12, spawn 10.74,
 video connect 60.43, audio connect 7.25, setup 17.43), 100.58 ms to first frame,
 and 262.14 ms finalize. It is consistent with the matrix and not worse; the
-queue-1 first take remains the observed maximum. For Phase 2, treat ~105 ms as
+queue-1 first take remains the observed maximum. For the async-start change, treat ~105 ms as
 the current worst-case block and ~55–60 ms of `video connect` as the part the
 async-start change must remove from the main thread.
 
@@ -220,30 +217,30 @@ unit test.
 
 ## Known failure modes and named tests to add
 
-These are the Phase 0 guardrails. Existing behavior is from code inspection and
-the matrix above; the tests land with the Phase 1/2 fixes.
+These are the baseline guardrails. Existing behavior is from code inspection and
+the matrix above; the tests were added with the lifecycle and async-start fixes.
 
-| Test name | Phase | Harness | Expected after fix | Current v0.9.1 risk |
-|---|---|---|---|---|
-| `drop-without-final-video` | 1 | selftest | Close video after N frames without `FINAL`; no MP4/status/log | EOF at the read loop does not set `failed`; a video-only session can publish a partial MP4 |
-| `drop-without-final-audio` | 1 | selftest | Same with audio enabled; no artifacts | Saved today only because the audio EOF marks failure; pin it |
-| `kill-after-n` | 1 | selftest | Abrupt client death/RST mid-stream; no publish, no orphan | Same EOF gap as above; no watchdog |
-| `hung-client` | 1 | selftest | Handshake + frames, then stop reading; helper aborts within the watchdog window | Blocking sockets, no post-handshake timeout |
-| `discard-path-failure` | 1 | helper fault injection or outcome unit test | Reset/restart failure exits cleanly; threads joined; no artifacts | Several reset error returns leave a joinable `audioThread`, risking `std::terminate` |
-| `overlapping-start` | 2 | mod state test / extracted core | Start during `Finalizing` is refused or queued; no port/output reuse | `stop()` clears `m_recording` before workers finish |
-| `full-queue` | 2/6 | `FrameQueue` unit test | Depth-1 producer yields duplicate markers, bounded memory, no audio drops | Behavior exists but is untested |
-| `audio-only-lead` | 1 | selftest | PCM + `FINAL` with zero video frames has a defined outcome (clean reject or defined audio-only result) | Existing `--audio-lead` still sends video |
-| `abort-before-audio-connect` | 1 | selftest | Abort after video handshake, before PCM connect: silent exit, no artifacts | Only covered manually in `TESTING.md` |
-| `final-count-mismatch` | 1 | selftest, protocol v9 | Mismatched frame/sample counts are rejected, never published | `FINAL` carried no counts in v8 (fixed by v9/Phase 1) |
-| `existing-output-suffix` | 1 | `run-helper-tests.sh` | Existing output gets `_2.mp4`; original untouched | Covered manually in `TESTING.md` section 3 |
-| `artifacts-absent` | 1 | shared assertion helper | Every abort/EOF/watchdog path leaves no MP4/status/log and no `/dev/shm` leftovers | Abort paths are correct today; failure paths are not centralised |
+| Test name | Harness | Expected after fix | Current v0.9.1 risk |
+|---|---|---|---|
+| `drop-without-final-video` | selftest | Close video after N frames without `FINAL`; no MP4/status/log | EOF at the read loop does not set `failed`; a video-only session can publish a partial MP4 |
+| `drop-without-final-audio` | selftest | Same with audio enabled; no artifacts | Saved today only because the audio EOF marks failure; pin it |
+| `kill-after-n` | selftest | Abrupt client death/RST mid-stream; no publish, no orphan | Same EOF gap as above; no watchdog |
+| `hung-client` | selftest | Handshake + frames, then stop reading; helper aborts within the watchdog window | Blocking sockets, no post-handshake timeout |
+| `discard-path-failure` | helper fault injection or outcome unit test | Reset/restart failure exits cleanly; threads joined; no artifacts | Several reset error returns leave a joinable `audioThread`, risking `std::terminate` |
+| `overlapping-start` | mod state test / extracted core | Start during `Finalizing` is refused or queued; no port/output reuse | `stop()` clears `m_recording` before workers finish |
+| `full-queue` | `FrameQueue` unit test | Depth-1 producer yields duplicate markers, bounded memory, no audio drops | Behavior exists but is untested |
+| `audio-only-lead` | selftest | PCM + `FINAL` with zero video frames has a defined outcome (clean reject or defined audio-only result) | Existing `--audio-lead` still sends video |
+| `abort-before-audio-connect` | selftest | Abort after video handshake, before PCM connect: silent exit, no artifacts | Only covered manually in `TESTING.md` |
+| `final-count-mismatch` | selftest, protocol v9 | Mismatched frame/sample counts are rejected, never published | `FINAL` carried no counts in v8 (fixed in v9) |
+| `existing-output-suffix` | `run-helper-tests.sh` | Existing output gets `_2.mp4`; original untouched | Covered manually in `TESTING.md` section 3 |
+| `artifacts-absent` | shared assertion helper | Every abort/EOF/watchdog path leaves no MP4/status/log and no `/dev/shm` leftovers | Abort paths are correct today; failure paths are not centralised |
 
-## Phase 3 PBO after — 1080p/60
+## PBO after — 1080p/60
 
 Measured 2026-12-06 with the automated playtest level (`auto_flat`, force TPS
-on) and the final Phase 3 build. This harness is deterministic and lets
+on) and the final PBO build. This harness is deterministic and lets
 `use-pbo` isolate the readback path, so the **PBO on/off rows below are the
-before/after comparison**. The Phase 0 rows above remain the real-level
+before/after comparison**. The baseline rows above remain the real-level
 reference; do not mix the two harnesses. Three runs per queue-3 video-only
 configuration; values are the median p50/p95 in milliseconds.
 
@@ -270,11 +267,11 @@ Interpretation:
   time becomes a duplicate marker, so the game thread never waits on the GPU.
 - Queue depth 1 under PBO produced 1 duplicate and 0 dropped frames, and the
   audio producer/consumer counts matched with `dropped 0`.
-- Against the Phase 0 real-level baseline (`frame` 1.791/2.303, `readback`
+- Against the baseline real-level rows (`frame` 1.791/2.303, `readback`
   1.663/2.047) the PBO p50 is roughly half, but content and harness differ.
   Compare the PBO on/off rows for the controlled effect.
 
-## Phase 3b decision — DEGAUSS, Force TPS off
+## Single-render decision — DEGAUSS, Force TPS off
 
 Five real-level recordings measured 2026-12-06 at 1920x1080/60 with PBO on,
 queue depth 3, audio on (44.1 kHz), and CQP 20. These runs exercise the actual
@@ -291,7 +288,7 @@ across the five per-session summaries; the histogram reports bucket upper bounds
 | Game update delta max | 18.431–22.527 ms |
 | Dropped / duplicated frames | 0 / 1 in every successful take |
 
-**Decision: defer Phase 3b.** The extra FBO render measured about 0.16 ms at
+**Decision: defer the single-render change.** The extra FBO render measured about 0.16 ms at
 the median, while the PBO copy measured about 0.70 ms. The capture path had no
 drops, and the update-delta p99 was 12.287 ms. This evidence does not show the
 extra render is a material bottleneck, so the expected gain from single-render /
@@ -299,28 +296,28 @@ present plus `vflip` is too small to justify the visual and pipeline changes now
 The 18–22.5 ms update-delta maxima are occasional spikes, but without a matched
 recording-off or displayed-frame-time measurement they cannot be attributed to
 recording. Three of the five takes included discarded attempts; their timing
-histograms aggregate across those attempts. Reopen Phase 3b if controlled
+histograms aggregate across those attempts. Reopen it if controlled
 frame-time comparisons show a meaningful gameplay improvement.
 
-## What later phases must cite
+## What later work must cite
 
-- **Phase 2 (async start):** in-game `startup total` (80.4–104.8 ms, worst
+- **Async start:** in-game `startup total` (80.4–104.8 ms, worst
   104.82 ms) and `video connect` (54.5–60.4 ms); acceptance is `start()` well
-  under 50 ms, so most of `video connect` must leave the main thread. Phase 2
+  under 50 ms, so most of `video connect` must leave the main thread. That change
   adds a `Start request` row for the remaining main-thread block; compare it
   against `startup total` from this table rather than against the new async
   request-to-recording total.
-- **Phase 3 (PBO):** complete. In the controlled playtest the PBO path cuts
+- **PBO readback:** complete. In the controlled playtest the PBO path cuts
   `frame` p50 from 1.407 to 0.831 ms and removes the synchronous `readback`
   stall (1.407 → 0.035 ms), with `duplicated 0` and `dropped 0` at queue depth 3.
   Queue depth 1 with audio stayed responsive: one duplicate, 0 dropped, and
-  audio `dropped 0`. See **Phase 3 PBO after** above. The Phase 0 row to beat was
+  audio `dropped 0`. See **PBO after** above. The baseline row to beat was
   `frame` 1.791/2.303 ms and `readback` 1.663/2.047 ms at 1080p/60, queue
   depth 3, audio on.
-- **Phase 1 (lifecycle):** removes the partial-publish and `std::terminate`
+- **Lifecycle:** removes the partial-publish and `std::terminate`
   failures above; the helper finalize numbers (48.1 ms audio / 28.4 ms video at
   1080p/60) are the "no regression" reference.
-- **Phase 5 (encoder/mux):** helper `receive`, `stop_encoder`, `crop`, `mux`,
+- **Encoder/mux:** helper `receive`, `stop_encoder`, `crop`, `mux`,
   and `total` from the measured table; acceptance is same or better finalize
   time and identical sync/quality.
 
@@ -355,5 +352,5 @@ python3 scripts/helper-selftest.py --port 27183 --audio-port 27184 \
 ## Baseline commit
 
 Tagged pristine state: `v0.9.1-baseline` (`2e4450f`). The instrumentation and
-this file are the first changes after that tag; Phase 1 must branch from the
+this file are the first changes after that tag; later work must branch from the
 commit that contains them.

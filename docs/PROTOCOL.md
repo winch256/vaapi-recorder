@@ -11,8 +11,7 @@ Current version: **v9**. The v9 commit/count delta is described below.
 - Two loopback TCP connections inside the Bottles sandbox:
   - **video/control** on `ipc-port` (default `27183`),
   - **PCM** on the adjacent port (`ipc-port + 1`, default `27184`).
-- The helper currently listens; the mod connects (Phase 4 in `ROADMAP.md` proposes
-  inverting or negotiating this).
+- The helper currently listens; the mod connects.
 - Both sides are little-endian x86/Wine. Packed structs are sent in host byte order;
   no network byte-order conversion is performed.
 - `TCP_NODELAY` is set on both connections. Packets are framed by the structs below;
@@ -233,4 +232,4 @@ v9 makes the commit rule explicit:
 - Post-connection reads use `SO_RCVTIMEO` and a quiet-period watchdog; process
   waits (`ffmpeg`, `ffprobe`, mux) are bounded and escalate to `SIGKILL`.
 
-See `ROADMAP.md` Phase 1 for the implementation plan.
+See the connection/session flow section above for the implementation plan.

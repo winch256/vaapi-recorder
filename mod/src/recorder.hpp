@@ -140,8 +140,6 @@ public:
     /// Discards frames already queued but keeps recording for the next attempt.
     void discardFrames();
     void captureFrame(cocos2d::CCNode* node);
-    /// Records the game-layer update delta for frame-pacing diagnostics.
-    void recordGameUpdateDelta(float dt);
     void setErrorCallback(std::function<void(std::string)> callback);
     void setCompletionCallback(CompletionCallback callback);
     void setStartedCallback(std::function<void()> callback);

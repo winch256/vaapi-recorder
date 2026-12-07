@@ -1,5 +1,5 @@
 {
-  "id": "phase2-async-start",
+  "id": "async-start",
   "level": { "embedded": "auto_flat" },
   "record": {
     "audio": false,

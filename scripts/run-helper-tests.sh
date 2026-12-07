@@ -8,7 +8,7 @@
 #   ./scripts/run-helper-tests.sh
 #   USE_FLATPAK=1 ./scripts/run-helper-tests.sh
 #
-# Phase 1 cases: drop-without-final, kill-after, hung-client,
+# Failure cases: drop-without-final, kill-after, hung-client,
 # final-count-mismatch, and reset-path fault injection.
 #
 # Requirements: an AMD VAAPI device, ffmpeg + av1_vaapi, /dev/shm, and
@@ -171,7 +171,7 @@ launch_helper "$ABORT_OUT" 640 360 20 4 1 120 0x0
 run_client "$ABORT_OUT" 640 360 120 20 4 1 120 0x0 --abort >/dev/null
 check_abort "abort" "$ABORT_OUT"
 
-# --- Phase 1 failure cases: no partial publish, no artifacts ----------------
+# --- Failure cases: no partial publish, no artifacts ------------------------
 DROP_AUDIO_OUT="$OUTDIR/drop-audio-$STAMP.mp4"
 launch_helper "$DROP_AUDIO_OUT" 640 360 20 4 1 120 0x0
 run_client "$DROP_AUDIO_OUT" 640 360 120 20 4 1 120 0x0 --drop-without-final >/dev/null 2>&1 || true

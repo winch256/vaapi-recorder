@@ -78,7 +78,7 @@
     "debug-timing": {
       "type": "bool",
       "name": "Log Timing Stats",
-      "description": "Logs per-session p50/p95 timings for capture, queue handoff, socket sends, startup, and finalization. Leave off for normal play; used to collect Phase 0 baselines.",
+      "description": "Logs per-session p50/p95 timings for capture, queue handoff, socket sends, startup, and finalization. Leave off for normal play.",
       "default": false
     },
     "encoder-title": {

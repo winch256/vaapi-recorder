@@ -2,7 +2,7 @@
 
 Standalone Geometry Dash recording mod for Linux/Wine/Bottles with a native AV1 VAAPI hardware-encoding helper.
 
-**Status:** v0.9.1, protocol v9. Roadmap Phases 0-3 are complete (helper hardening, async start, PBO readback). Audio-first AV1+FLAC recording works through Wine; deterministic in-game playtests cover the main matrix, with manual visual/audio feel checks still useful.
+**Status:** v0.9.1, protocol v9. The helper hardening (commit semantics/watchdog), async session start, and PBO async readback are complete. Audio-first AV1+FLAC recording works through Wine; deterministic in-game playtests cover the main matrix, with manual visual/audio feel checks still useful.
 
 ## Quick start
 
@@ -48,10 +48,9 @@ Use the small **REC** button at the top-left of a level's info screen to start p
 | `docs/DESIGN.md` | Design notes: goals, key decisions, status, risks |
 | `docs/ARCHITECTURE.md` | Runtime process/data-flow design and failure handling |
 | `docs/PROTOCOL.md` | Wire protocol layout, session flow, validation, and versioning |
-| `docs/ROADMAP.md` | Ordered hardening/performance phases, gates, and acceptance criteria |
 | `docs/TESTING.md` | Verification checklist |
 | `docs/PLAYTEST.md` | Deterministic in-game playtest automation using an embedded auto level |
-| `docs/BASELINE.md` | Phase 0 measurements, verification results, and named tests to add |
+| `docs/BASELINE.md` | Baseline measurements, verification results, and named tests |
 | `container/` | Podman scripts and local build image |
 | `mod/` | Geode mod project (Win64, GD 2.2091, Geode 6.0.0) |
 | `helper/` | Native Linux encoder helper project |

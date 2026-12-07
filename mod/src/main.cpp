@@ -527,7 +527,6 @@ class $modify(SchedulerHook, cocos2d::CCScheduler) {
 
 class $modify(GameLayerHook, GJBaseGameLayer) {
     void update(float dt) {
-        Recorder::get().recordGameUpdateDelta(dt);
         // Fallback in case the scene-transition hook runs before PlayLayer::get()
         // is populated. Guarded by the pending flag, so it starts only once.
         consumePendingRecord();

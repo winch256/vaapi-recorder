@@ -1,6 +1,6 @@
 # Testing Checklist
 
-Run these after each build, and again after changing protocol, capture, or encoder settings. Current coverage includes the protocol v9/session-hardening work (Roadmap Phases 0-3), the frame queue, `/dev/shm` buffering, PBO readback, and audio-first FMOD/FLAC capture.
+Run these after each build, and again after changing protocol, capture, or encoder settings. Current coverage includes the protocol v9/session-hardening work, the frame queue, `/dev/shm` buffering, PBO readback, and audio-first FMOD/FLAC capture.
 
 For the automated version of the in-game checks using an embedded auto level, see `docs/PLAYTEST.md` and `scripts/playtest/run.sh`.
 
@@ -88,7 +88,7 @@ USE_FLATPAK=1 ./scripts/run-helper-tests.sh   # match the Bottles launch path
 ./scripts/run-helper-tests.sh                 # direct host run
 ```
 
-Add `--debug-timing` to the helper to log the Phase 0 per-session timing line.
+Add `--debug-timing` to the helper to log the per-session timing line.
 The baseline of record, including the measured in-game rows, is in
 `docs/BASELINE.md`.
 
@@ -193,20 +193,15 @@ background helper launch.
 ### PBO readback check
 
 * With **Async PBO Readback** on (default), start a take and confirm the Geode log's `Recording requested`/`Recording started` lines end with `readback PBO async`, followed later by a `PBO readback: polls ..., ready ..., not-ready ..., issues ..., copies ..., copy failures 0, no free buffer ...` line. The final `Timing` line gains a `pbo copy` p50/p95.
-* Confirm video is upright and matches the preview, including a shader level. The FBO render, projection delegate, and `ShaderLayer` flip are unchanged in this phase, so any visual regression is a blocker.
+* Confirm video is upright and matches the preview, including a shader level. The FBO render, projection delegate, and `ShaderLayer` flip are unchanged, so any visual regression is a blocker.
 * Enable **Log Timing Stats** and compare `readback` and `pbo copy`: `readback` should be tens of microseconds (async issue), the data movement should appear in `pbo copy`, and `frame` p50 should be lower than the synchronous path at the same settings.
 
-For Phase 3b performance evidence, enable **Log Timing Stats**, leave **Force TPS**
-off, and record the same demanding level several times with the current build and
-the single-render prototype. Keep resolution, FPS, audio, queue depth, and game
-settings fixed. Save the Geode log after each take and compare `frame` p50/p95/p99,
-`render` p50/p95, `game update delta` p50/p95/p99/max, and frame handoff duplicate/
-drop counts. The game update delta comes from the engine's update callback; it is
-not a display-present timestamp, so use an external frame-time capture if you need
-actual presented FPS or stutter counts. With Force TPS on, the logged delta is the
-fixed simulation step and cannot be used as display frame pacing. Also inspect the
-resulting video for orientation and shader/visual regressions after the prototype's
-`vflip` path.
+For performance evidence, enable **Log Timing Stats**, leave **Force TPS**
+off, and record the same demanding level several times with two builds. Keep
+resolution, FPS, audio, queue depth, and game settings fixed. Save the Geode log
+after each take and compare `frame` p50/p95/p99, `render` p50/p95,
+`readback`/`pbo copy` p50/p95, and frame handoff duplicate/drop counts. Also inspect
+the resulting video for orientation and shader/visual regressions.
 * Disable **Async PBO Readback**, record again, and confirm the log says `readback synchronous`, `pbo copy` is `0.000/0.000`, and the video still finalizes with `duplicated 0`, `dropped 0`, and clean audio.
 * Set **Frame Queue Depth** to 1 with PBO on and record at 1080p/60. Gameplay must stay responsive, video `dropped` must stay 0 for the live attempt, and audio `dropped` must stay 0 even if video `duplicated` rises.
 * Press stop while the log is still in `Recording`; confirm the last captured frame is not lost (`sent` covers `captured`) and the flush does not hang the game (the bounded wait is 100 ms).

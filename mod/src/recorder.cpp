@@ -74,7 +74,7 @@ struct Recorder::Session {
     std::atomic<bool> audioGateOpen{false};
     std::vector<float> audioScratch; // audio worker-owned
 
-    // Phase 0 timing. Disabled unless the debug timing setting is on, so the
+    // Timing. Disabled unless the debug timing setting is on, so the
     // production path only pays a relaxed atomic load per recorded stage.
     bool timingEnabled = false;
     // True when the session actually uses the PBO readback path. A requested
@@ -88,7 +88,6 @@ struct Recorder::Session {
     DurationHistogram socketSend;
     DurationHistogram audioSocketSend;
     DurationHistogram frameTotal;
-    DurationHistogram gameUpdateDelta;
     DurationHistogram finalize;
     Clock::time_point startBegin;
     double startupRequestMs = -1.0;
@@ -662,7 +661,6 @@ void Recorder::logFrameStats(Session const& session, uint32_t sent) const {
     if (!session.timingEnabled) return;
 
     auto frame = session.frameTotal.summary();
-    auto gameUpdate = session.gameUpdateDelta.summary();
     auto reserve = session.reserve.summary();
     auto render = session.render.summary();
     auto readback = session.readback.summary();
@@ -683,11 +681,6 @@ void Recorder::logFrameStats(Session const& session, uint32_t sent) const {
         readback.p50Ms, readback.p95Ms, pboCopy.p50Ms, pboCopy.p95Ms,
         publish.p50Ms, publish.p95Ms,
         send.p50Ms, send.p95Ms, audioSend.p50Ms, audioSend.p95Ms);
-    geode::log::info(
-        "Game update delta ms (p50/p95/p99, max; n={}): {:.3f}/{:.3f}/{:.3f}, {:.3f}{}",
-        gameUpdate.count, gameUpdate.p50Ms, gameUpdate.p95Ms, gameUpdate.p99Ms,
-        gameUpdate.maxMs,
-        session.settings.forceTps ? " [force-tps: simulation delta, not display cadence]" : "");
     geode::log::info(
         "Timing startup: request {:.2f} ms, total {:.2f} ms (audio {:.2f}, spawn {:.2f}, "
         "video connect {:.2f}, audio connect {:.2f}, setup {:.2f}); "
@@ -752,7 +745,6 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
     session->socketSend.setEnabled(session->timingEnabled);
     session->audioSocketSend.setEnabled(session->timingEnabled);
     session->frameTotal.setEnabled(session->timingEnabled);
-    session->gameUpdateDelta.setEnabled(session->timingEnabled);
     session->finalize.setEnabled(session->timingEnabled);
 
     if (session->settings.audioEnabled) {
@@ -1245,13 +1237,6 @@ void Recorder::captureFrame(cocos2d::CCNode* node) {
     alignAudio();
     markCaptured();
     if (timing) session->frameTotal.record(Clock::now() - frameBegin);
-}
-
-void Recorder::recordGameUpdateDelta(float dt) {
-    auto session = m_session;
-    if (!session || !session->timingEnabled || !isRecording() || dt <= 0.f) return;
-    session->gameUpdateDelta.record(std::chrono::duration_cast<Clock::duration>(
-        std::chrono::duration<float>(dt)));
 }
 
 void Recorder::audioWorker(std::shared_ptr<Session> session) {

@@ -140,7 +140,7 @@ real music-end auto-stop branch runs without waiting for a full song.
 `probeStartWhileFinalizing: true` asks the harness to call the recorder start path
 again while the take is finalizing. The result is recorded as
 `overlapProbeDone`, `overlapProbeRejected`, and `overlapProbeError` in
-`report.json`; `phase2-async-start` asserts the probe was rejected.
+`report.json`; `async-start` asserts the probe was rejected.
 
 ### REC-button route
 
@@ -402,7 +402,7 @@ playtest run, then rebuild normally to return the bottle to a release install.
 | `flat-120fps` | `auto_flat` | completes, 120 FPS | frame count/duration |
 | `auto-shader` | `auto_shader` | completes, audio off | golden-frame RGB error, orientation |
 | `flat-record-button` | `auto_flat`, `recordButton` | completes | REC geometry, notifications/icons, no control overlap |
-| `phase2-async-start` | `auto_flat` | stop after 90 frames | `Start request` < 50 ms, overlap probe rejected |
+| `async-start` | `auto_flat` | stop after 90 frames | `Start request` < 50 ms, overlap probe rejected |
 | `force-tps-on` | `auto_flat` | completes, force-TPS | duration/counters + cross-run match |
 | `force-tps-off` | `auto_flat` | completes, no force-TPS | duration/counters + cross-run match |
 | `queue-depth-1` | `auto_flat` | completes, queue depth 1 | no crash, handoff dropped 0, duplicates bounded (PBO startup) |
