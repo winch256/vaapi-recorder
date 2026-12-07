@@ -2,7 +2,7 @@
 
 Standalone Geometry Dash recording mod for Linux/Wine/Bottles with a native AV1 VAAPI hardware-encoding helper.
 
-**Status:** v0.9.1, protocol v9. Audio-first recording is implemented and working through Wine; in-game verification is still manual.
+**Status:** v0.9.1, protocol v9. Roadmap Phases 0-3 are complete (helper hardening, async start, PBO readback). Audio-first AV1+FLAC recording works through Wine; deterministic in-game playtests cover the main matrix, with manual visual/audio feel checks still useful.
 
 ## Quick start
 
@@ -55,7 +55,7 @@ Use the small **REC** button at the top-left of a level's info screen to start p
 | `container/` | Podman scripts and local build image |
 | `mod/` | Geode mod project (Win64, GD 2.2091, Geode 6.0.0) |
 | `helper/` | Native Linux encoder helper project |
-| `scripts/` | Install, launch, and protocol self-test helpers |
+| `scripts/` | Install/launch helpers, protocol self-test, and in-game playtest runner |
 | `shared/` | Shared wire protocol definitions |
 
 ## Build/install details

@@ -1,14 +1,15 @@
-# Baseline — Phase 0
+# Baseline — Phase 0 record
 
-Status: **Phase 0 complete; Phase 3 PBO results and Phase 3b decision appended.** This file is the
-Phase 0 baseline of record for `docs/ROADMAP.md`, with the controlled Phase 3
-PBO before/after table added at the end of the in-game section. Later phases
+Status: **Phase 0 baseline established; later phase measurements appended.** This file is the
+Phase 0 baseline of record for `docs/ROADMAP.md`, with controlled Phase 3 PBO
+before/after results and the Phase 3b decision appended later. Later phases
 must name the row they improve or the failure they remove.
 
-Measured on the v0.9.1 tree plus the Phase 0 timing instrumentation (commit
-recorded at the bottom). Protocol remains v8; no runtime behavior changed by
-Phase 0. The in-game rows were collected on 2026-12-03 from the Geode logs; the
-helper rows use the Flatpak sandbox.
+The initial baseline was measured on the v0.9.1 tree plus the Phase 0 timing
+instrumentation (commit recorded at the bottom). Phase 0 itself changed no
+runtime behavior; the PBO numbers were recorded after Phase 3 landed. The
+in-game rows were collected from Geode logs (2026-12-03 baseline, 2026-12-04/06
+Phase 3); the helper rows use the Flatpak sandbox.
 
 ## What was added
 
@@ -26,7 +27,7 @@ helper rows use the Flatpak sandbox.
   copy, finalize, and total wall time.
 - `scripts/run-helper-tests.sh`: runs the existing protocol matrix with fresh
   output paths and asserts success, abort artifacts, invalid-setting rejection,
-  and `/dev/shm` cleanup. Phase 1 extends it with the failure cases below.
+  and `/dev/shm` cleanup. Phase 1 extended it with the failure cases below.
 
 Timing is disabled by default. The disabled path costs one relaxed atomic load
 per recorded stage. Histograms use 256 log buckets (~12.5 % resolution) and are
@@ -72,7 +73,7 @@ conservative.
 | Mesa / OpenGL | Mesa 26.2.7, OpenGL 4.6 |
 | Bottles | Flatpak 1.18.6, `com.usebottles.bottles` 67.7, bottle `Geometry-Dash` |
 | Encoder | FFmpeg 7.1.3 inside the Bottles sandbox, `av1_vaapi` on `/dev/dri/renderD128` |
-| Mod/helper | v0.9.1 + Phase 0 instrumentation, protocol v8 |
+| Mod/helper | v0.9.1 + Phase 0 instrumentation (protocol v8 at baseline) |
 | Test input | `scripts/helper-selftest.py`, 120 frames, 48 kHz stereo sine |
 
 The checked-in runner defaults to running `helper/bin` directly. Those host runs
@@ -233,7 +234,7 @@ the matrix above; the tests land with the Phase 1/2 fixes.
 | `full-queue` | 2/6 | `FrameQueue` unit test | Depth-1 producer yields duplicate markers, bounded memory, no audio drops | Behavior exists but is untested |
 | `audio-only-lead` | 1 | selftest | PCM + `FINAL` with zero video frames has a defined outcome (clean reject or defined audio-only result) | Existing `--audio-lead` still sends video |
 | `abort-before-audio-connect` | 1 | selftest | Abort after video handshake, before PCM connect: silent exit, no artifacts | Only covered manually in `TESTING.md` |
-| `final-count-mismatch` | 1 | selftest, protocol v9 | Mismatched frame/sample counts are rejected, never published | `FINAL` carries no counts in v8 |
+| `final-count-mismatch` | 1 | selftest, protocol v9 | Mismatched frame/sample counts are rejected, never published | `FINAL` carried no counts in v8 (fixed by v9/Phase 1) |
 | `existing-output-suffix` | 1 | `run-helper-tests.sh` | Existing output gets `_2.mp4`; original untouched | Covered manually in `TESTING.md` section 3 |
 | `artifacts-absent` | 1 | shared assertion helper | Every abort/EOF/watchdog path leaves no MP4/status/log and no `/dev/shm` leftovers | Abort paths are correct today; failure paths are not centralised |
 

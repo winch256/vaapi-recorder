@@ -1,6 +1,6 @@
 # Testing Checklist
 
-Run these after each build, and again after changing protocol, capture, or encoder settings. Phases 0-8, the frame queue, `/dev/shm` buffering, and audio-first FMOD/FLAC capture are implemented.
+Run these after each build, and again after changing protocol, capture, or encoder settings. Current coverage includes the protocol v9/session-hardening work (Roadmap Phases 0-3), the frame queue, `/dev/shm` buffering, PBO readback, and audio-first FMOD/FLAC capture.
 
 For the automated version of the in-game checks using an embedded auto level, see `docs/PLAYTEST.md` and `scripts/playtest/run.sh`.
 

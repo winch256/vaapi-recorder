@@ -426,9 +426,9 @@ it a big-bang refactor.
 - A failed session can be diagnosed from its report/log without reproducing it.
 - Documentation matches the shipped protocol and behavior.
 
-## Protocol changes (v9)
+## Protocol changes (v9, implemented)
 
-Phase 1 needs a versioned protocol change. Keep it small and explicit:
+Implemented in Phase 1. Keep this as the v9 delta/contract summary:
 
 - `kVersion = 9`.
 - `FINAL` on the video socket carries expected video frame count (and remains the

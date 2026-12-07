@@ -4,7 +4,7 @@ Concise design notes: goals, key decisions, status, and risks. For the wire prot
 
 ## Status
 
-**v0.9.1 / protocol v8** is implemented and buildable. Audio-first capture, RAM buffering, discard/abort controls, AV1 VAAPI encoding, and auto-stop modes are in place. In-game verification remains manual after restarting GD.
+**v0.9.1 / protocol v9.** Roadmap Phases 0-3 are complete: helper commit semantics/watchdog, async session start, and PBO async readback. Audio-first capture, RAM buffering, discard/abort controls, AV1 VAAPI encoding, and auto-stop modes are in place. A deterministic in-game playtest harness covers the main matrix; manual visual/audio feel checks still matter.
 
 ## Goal
 
