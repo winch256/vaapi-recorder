@@ -51,6 +51,7 @@ Use the small **REC** button at the top-left of a level's info screen to start p
 | `docs/TESTING.md` | Verification checklist |
 | `docs/PLAYTEST.md` | Deterministic in-game playtest automation using an embedded auto level |
 | `docs/BASELINE.md` | Baseline measurements, verification results, and named tests |
+| `docs/IMPROVEMENT-PLAN.md` | Prioritized plan for docs-driven code, packaging, and compatibility improvements |
 | `container/` | Podman scripts and local build image |
 | `mod/` | Geode mod project (Win64, GD 2.2091, Geode 6.0.0) |
 | `helper/` | Native Linux encoder helper project |

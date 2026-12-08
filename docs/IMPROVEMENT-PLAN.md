@@ -1,0 +1,479 @@
+# Docs-Driven Improvement Plan
+
+Status: proposed
+
+This plan lists changes to the VAAPI Recorder mod that are directly motivated by
+the Geode documentation in `gd-mod-workspace/docs`. It is intentionally ordered
+by risk and value: portability and state correctness first, compatibility and
+API work next, and the async IPC migration last.
+
+The plan does not change the wire protocol or the helper's encoding pipeline.
+Changes that could affect capture timing or the Wine launch path are called out
+with explicit verification steps.
+
+## Goals
+
+- Remove machine-specific defaults so a fresh install works without editing
+  `mod.json`.
+- Make per-level and per-session state reset predictably and stop sharing
+  mutable globals across hooks.
+- Reduce hook compatibility risk, especially around `CCScheduler::update`.
+- Use documented Geode APIs for UI, events, file I/O, and settings.
+- Keep the existing capture/encoding behaviour intact unless a phase explicitly
+  says otherwise.
+
+## Non-goals
+
+- Rewriting the FBO/PBO capture path.
+- Changing the helper protocol or AV1/FLAC muxing.
+- Making the mod cross-platform. It remains a Windows/Wine mod with a Linux
+  helper.
+
+---
+
+## Phase 1: Portable paths and packaging
+
+**Priority:** highest
+**Risk:** medium (path translation under Wine)
+**Primary docs:** `mods/settings.md`, `mods/resources.md`,
+`mods/guidelines-tips.md`, `getting-started/sdk.md`
+
+### Problem
+
+`mod/mod.json` hardcodes this machine's Bottles path:
+
+- `helper-path` default:
+  `/home/wing/.var/app/com.usebottles.bottles/data/bottles/bottles/Geometry-Dash/drive_c/geode-recorder/vaapi-recorder-helper`
+- `output-directory` default:
+  `/home/wing/.var/app/com.usebottles.bottles/data/bottles/bottles/Geometry-Dash/drive_c/vaapi-recorder-renders`
+
+The settings also claim spaces are unsupported, while `mod/src/wine_spawn.cpp`
+now quotes every argument and `README.md` says spaces and metacharacters work.
+
+### Tasks
+
+1. Add a small path-conversion utility in the mod, for example
+   `src/sandbox_path.hpp/.cpp`:
+   - Convert `Z:\...` and `Z:/...` to `/...`.
+   - Convert `C:\...` to `$WINEPREFIX/drive_c/...` when `WINEPREFIX` is
+     available.
+   - If `WINEPREFIX` is unavailable, fall back to deriving the prefix from the
+     loaded DLL path (`GetModuleFileNameW`) or from an install-seeded config
+     value.
+   - Normalize `\` to `/` for the helper.
+   - Return a `Result`/error string instead of throwing.
+
+2. Change path settings in `mod/mod.json`:
+   - `helper-path`: use the `file` setting type with a default such as
+     `{mod_resources_dir}/vaapi-recorder-helper`.
+   - `output-directory`: use the `folder` setting type with a default such as
+     `{mod_save_dir}/renders`.
+   - `ffmpeg-path`: use `file` with default `/usr/bin/ffmpeg`, or keep `string`
+     if the Wine file dialog is too awkward for `/usr` paths. Add a description
+     either way.
+   - `vaapi-device`: use `file` with default `/dev/dri/renderD128`, or keep
+     `string` with a description.
+   - Verify the exact `getSettingValue` path type against the Geode 6.0.0 SDK.
+     The settings page shows `std::filesystem::path`, while the v6 migration
+     guide says Geode APIs use `asp::fs::Path`; use whatever the SDK actually
+     exposes.
+
+3. Update `src/main.cpp::buildRecorderSettings`:
+   - Read path settings into the existing `RecorderSettings` string fields.
+   - Run each through the sandbox-path converter before handing it to the
+     helper.
+   - Keep `SessionOverrides` accepting strings so playtests and external
+     callers can still pass exact Unix paths.
+
+4. Bundle the helper:
+   - Add the helper to `mod/resources/` and declare it under
+     `resources.files` in `mod/mod.json`.
+   - Update `scripts/install.sh` to ensure the extracted helper is executable
+     (`chmod 0755`) after Geode installs the `.geode`.
+   - Confirm the Geode v6 native-binary layout: the migration guide says native
+     binaries moved from `resources/<modid>/binaries` to `binaries`; use
+     `resources.files` for an executable helper rather than assuming it behaves
+     like a linked DLL.
+   - If bundling is not feasible yet, have `scripts/install.sh` write the
+     detected helper and output paths into a Geode saved value or config file,
+     and use those as first-run defaults instead of `/home/wing`.
+
+5. Fix setting descriptions:
+   - `helper-path`: remove "Must not contain spaces".
+   - `output-directory`: remove "Keep it free of spaces".
+   - Explain that paths are Linux paths inside the Bottles sandbox and that the
+     mod converts Geode/Windows paths for the helper.
+
+6. Update `scripts/install.sh` output text and `README.md` to describe the new
+   first-run behaviour.
+
+### Acceptance criteria
+
+- No `/home/wing` or other machine-specific absolute path remains in the
+  repository.
+- A fresh bottle can record after installing the `.geode` without manually
+  editing `helper-path` or `output-directory`.
+- A path containing spaces works for both the helper and output directory.
+- Missing helper, missing output directory, and unconvertible Windows path each
+  produce a clear notification instead of a spawn failure.
+
+### Verification
+
+- Fresh Bottles prefix, default settings, REC button.
+- Custom helper path containing spaces and shell metacharacters.
+- Output directory containing spaces.
+- Non-ASCII output path, if supported by the helper.
+- Missing/unreadable helper binary.
+
+---
+
+## Phase 2: Move capture state into `Fields` and `Recorder`
+
+**Priority:** high
+**Risk:** low-medium
+**Primary docs:** `tutorials/fields.md`
+
+### Problem
+
+`mod/src/main.cpp` uses file-scope globals for capture state:
+
+```cpp
+bool g_levelDone;
+bool g_popupShown;
+bool g_capturing;
+bool g_pendingRecord;
+bool g_diedWhileRecording;
+bool g_waitingForMusic;
+bool g_musicQueryWarned;
+float g_totalTime;
+float g_afterEndTimer;
+float g_extraTime;
+float g_lastFrameTime;
+double g_tpsAccumulator;
+```
+
+The docs describe exactly this as the pattern `Fields` replaces: values are
+shared across instances and do not reset automatically.
+
+### Tasks
+
+1. Move per-play-layer timing and auto-stop state into
+   `GJBaseGameLayer`/`PlayLayer` fields:
+   - `m_levelDone`
+   - `m_popupShown`
+   - `m_totalTime`
+   - `m_afterEndTimer`
+   - `m_extraTime`
+   - `m_lastFrameTime`
+   - `m_waitingForMusic`
+   - `m_musicQueryWarned`
+   - `m_diedWhileRecording` (or keep the death flag in `Recorder`; see below)
+
+2. Move the force-TPS accumulator into `cocos2d::CCScheduler::Fields`.
+
+3. Move cross-hook state into `Recorder`:
+   - `m_capturing`: read by `GJBaseGameLayerHook` and `ShaderLayerHook`.
+     Expose `Recorder::isCapturing()` or an RAII capture guard so the flag
+     cannot stay set after an early return.
+   - `m_pendingRecord`: written by `LevelInfoLayer`, consumed by `PlayLayer`
+     and `GJBaseGameLayer`.
+   - The death flag can live here too, since `PlayerDeathHook`,
+     `PlayLayerHook`, and `GJBaseGameLayerHook` all touch it.
+
+4. Remove `resetCaptureTiming()` work that is now handled by field
+   initialization. Keep an explicit reset for values that must be reset within
+   the same `PlayLayer` instance, such as after a respawn.
+
+5. Update `resetLevel()` and `resetCaptureState()` so the new owners are the
+   single source of truth.
+
+### Acceptance criteria
+
+- Starting a second level does not inherit timing or auto-stop state from the
+  first.
+- Death/respawn resets the same values as before.
+- `g_capturing` cannot remain true after `captureFrame` returns.
+- The playtest harness still observes the same state transitions.
+
+### Verification
+
+- Complete a level, return to the level info screen, play another level.
+- Die and respawn during a recording.
+- Cancel during `Starting`.
+- Start/stop via the REC button and via the keybind.
+- Run the existing playtest matrix.
+
+---
+
+## Phase 3: Hook compatibility and ordering
+
+**Priority:** high
+**Risk:** medium (can break other mods if priorities are chosen poorly)
+**Primary docs:** `tutorials/hookpriority.md`, `mods/guidelines-tips.md`
+
+### Problem
+
+The mod hooks several broadly used functions, including
+`cocos2d::CCScheduler::update`. The docs specifically call out hooking
+`CCScheduler::update` to run per-frame code as a compatibility red flag and
+recommend `scheduleSelector` where possible. `force-tps` is enabled by default,
+so this hook is active for every recording.
+
+### Tasks
+
+1. Add `static void onModify(auto& self)` blocks only where an ordering
+   requirement actually exists:
+   - `ShaderLayerHook::visit`: compose predictably with mods that change
+     scaling or transforms.
+   - `GJBaseGameLayerHook::update`: define whether capture runs before or after
+     other update hooks.
+   - `PlayLayer` hooks if another mod's state changes affect level completion or
+     respawn handling.
+   - `CCSchedulerHook::update`: define ordering relative to other scheduler hooks
+     if the hook stays.
+
+2. Use the documented before/after relationships:
+   `setHookPriorityBeforePre`, `setHookPriorityAfterPre`,
+   `setHookPriorityBeforePost`, `setHookPriorityAfterPost`. Do not use raw
+   numeric priorities or arithmetic on `Priority` values.
+
+3. Review the scheduler hook:
+   - Determine whether force-TPS can be implemented without hooking
+     `CCScheduler::update`. If it cannot, document why.
+   - Consider making `force-tps` opt-in (default `false`) so normal recordings
+     do not install an invasive scheduler path.
+   - If the hook stays, keep it tightly gated to `isRecording() && forceTps()`
+     and ensure the accumulator always resets outside that state.
+
+4. Investigate whether the capture tick can be a scheduled selector on the play
+   layer instead of a `GJBaseGameLayer::update` hook. Only switch if the capture
+   point (after simulation, before render) can be preserved exactly.
+
+5. Add comments explaining the ordering decisions so future changes do not
+   silently undo them.
+
+### Acceptance criteria
+
+- Hook priorities are explicit where needed and documented.
+- Force-TPS behaviour is unchanged when enabled.
+- Recording still captures the same frame timing as before.
+- A quick compatibility pass with common gameplay/scheduler mods does not show
+  new ordering problems.
+
+### Verification
+
+- Record with `force-tps` on and off.
+- Test with a speedhack or gameplay mod that also hooks scheduler/update paths.
+- Compare frame counts and timing statistics before/after the change.
+
+---
+
+## Phase 4: UI and API improvements
+
+**Priority:** medium
+**Risk:** low
+**Primary docs:** `tutorials/buttons.md`, `tutorials/nodetree.md`,
+`tutorials/positioning.md`, `tutorials/layouts.md`, `tutorials/events.md`,
+`mods/dependencies.md`
+
+### Tasks
+
+1. Update the REC button in `LevelInfoLayer`:
+   - Replace `CCMenuItemSpriteExtra::create` + `menu_selector` with
+     `CCMenuItemExt::createSpriteExtra` and a lambda.
+   - Assign string IDs, for example `"vaapi-record-menu"_spr` and
+     `"vaapi-record-button"_spr`.
+   - Replace `getChildByTag(kRecordMenuTag)` with `getChildByID`.
+   - Use screen-relative positioning or an existing menu/layout instead of raw
+     coordinates where practical.
+
+2. Replace `dynamic_cast` in playtest-only probes with `typeinfo_cast`, per the
+   mod guidelines. The current casts are in `main.cpp` around the playtest
+   `CCMenu`/`CCMenuItem` probing loop.
+
+3. Add recorder lifecycle events:
+   - `RecordingStartedEvent`
+   - `RecordingStoppedEvent` (success, message, path)
+   - `RecordingFailedEvent`
+   - `RecordingStateChangedEvent` if useful for overlays
+
+   Send them from `Recorder` and let `main.cpp` notifications listen, instead of
+   storing three `std::function` callbacks. Events are thread-safe in Geode v6,
+   but UI listeners must still hop to the main thread.
+
+4. Optional: publish a small API for other mods:
+   - Add an `api.headers` section to `mod.json`.
+   - Export query/start/stop functions with `GEODE_EVENT_EXPORT`, following the
+     dependencies tutorial.
+   - Keep the API optional and versioned; do not make other mods depend on
+     internal recorder types.
+
+### Acceptance criteria
+
+- The REC button still appears once, in the same place, and works after
+  returning to the level info screen.
+- The button and menu are discoverable by string ID.
+- No `dynamic_cast` remains in playtest code.
+- Recording notifications still fire on the main thread.
+- If an API is added, a sample consumer in the playtest harness can query
+  `isRecording()` and start/stop a session.
+
+### Verification
+
+- Open a level info screen repeatedly.
+- Start via REC, stop via keybind, start via keybind.
+- Run playtests with the button-probe assertions.
+- If an API is added, build a small test consumer or use the harness.
+
+---
+
+## Phase 5: Move blocking IPC/startup to Arc async
+
+**Priority:** medium, but large
+**Risk:** high (threading and real-time audio)
+**Primary docs:** `tutorials/async.md`
+
+### Problem
+
+The recorder owns two `std::jthread`s, uses blocking socket operations, and polls
+with `std::this_thread::sleep_for(1ms)`. The async tutorial recommends
+`arc::TcpStream` for networking, `arc::sleep` for waiting, and
+`async::TaskHolder` for object-bound task lifetimes.
+
+### Tasks
+
+1. Enable the required Arc features in `mod/CMakeLists.txt` before
+   `add_subdirectory($ENV{GEODE_SDK} ...)`:
+
+   ```cmake
+   set(ARC_FEATURE_NET ON CACHE BOOL "" FORCE)
+   ```
+
+2. Replace the lifecycle `std::jthread` with an `async::TaskHolder<void>` and an
+   `arc::Future<>` coroutine that:
+   - spawns the helper,
+   - connects both sockets with `arc::TcpStream`,
+   - performs the handshake,
+   - runs the video send/finalize loop.
+
+3. Replace 1 ms polling sleeps with `arc::sleep` or socket readiness waits.
+
+4. Decide the audio worker separately. The FMOD DSP producer is real-time and
+   lock-free, so keep that path as-is. The audio socket worker may move to async
+   only if notification/synchronization can avoid blocking the FMOD thread.
+
+5. Remove `std::stop_token` plumbing that is replaced by
+   `TaskHolder::cancel()`/`abort()`, but keep the existing cancel/abort
+   semantics.
+
+6. Keep the current state machine and callbacks/events unchanged until the async
+   version passes the same tests.
+
+### Acceptance criteria
+
+- No raw `std::jthread` remains in the lifecycle/video path.
+- Cancel during `Starting` still interrupts connect retries promptly.
+- Finalization still waits for both streams and reports the final path.
+- Audio continuity is unchanged.
+- No blocking call runs on an Arc runtime thread.
+
+### Verification
+
+- Full recording with audio.
+- Cancel during helper startup.
+- Kill the helper mid-recording.
+- Port collision and connect timeout.
+- Run timing statistics with `debug-timing` enabled and compare p50/p95 values.
+
+This phase should be developed behind a branch or compile-time switch if
+possible, because it is the highest-risk change in the plan.
+
+---
+
+## Phase 6: Smaller code and metadata improvements
+
+**Priority:** low
+**Risk:** low
+**Primary docs:** `tutorials/utils.md`, `mods/guidelines-tips.md`,
+`tutorials/migrate-v6.md`, `mods/settings.md`, `getting-started/sdk.md`,
+`mods/configuring.md`
+
+### Tasks
+
+1. Replace `std::ofstream` in `wine_spawn.cpp` with
+   `geode::utils::file::writeString` and handle the `Result`.
+2. Replace `std::random_device` token generation with a non-throwing entropy
+   source, or handle its failure explicitly.
+3. Make `sanitizeLevelName` UTF-8-safe if non-ASCII level names should survive.
+   The v6 migration guide discusses encoding and path handling.
+4. Settings polish:
+   - Add a "Controls" title before the keybind.
+   - Group `frame-queue-depth`, `use-pbo`, and `debug-timing` under "Advanced".
+   - Add descriptions for `ffmpeg-path` and `vaapi-device`.
+   - Add slider/input metadata where useful.
+   - Consider replacing the `auto-stop-mode` string enum with a boolean
+     `wait-for-music-end`.
+5. Metadata/build hygiene:
+   - Sync `project(... VERSION ...)` in `CMakeLists.txt` with `mod.json`.
+   - Add `links` and `issues` to `mod.json` if publishing.
+   - Reconsider the `performance` tag; `utility` and `offline` are more accurate.
+   - Set `CPM_SOURCE_CACHE` in build docs/CI.
+   - Add a `.gitignore` for `mod/build-win/` if this becomes a git repository.
+
+### Acceptance criteria
+
+- Launch-script write failures produce a recorder error instead of a silent
+  failure.
+- Token generation cannot throw.
+- Settings are grouped and described consistently.
+- Build and metadata match the packaged `.geode`.
+
+---
+
+## Effort and sequencing
+
+| Phase | Effort | Risk | Suggested order |
+|---|---|---|---|
+| 1. Portable paths/packaging | Medium | Medium | First |
+| 2. State ownership | Medium | Low-medium | Second |
+| 3. Hook compatibility | Medium | Medium | Third |
+| 4. UI/API/events | Medium | Low | Fourth |
+| 5. Async IPC | Large | High | Only after 1–4 are stable |
+| 6. Small improvements | Small | Low | Interleave with other phases |
+
+Do not combine Phase 1 and Phase 5 in one change. Path conversion bugs and async
+socket bugs produce very similar symptoms (helper fails to start), which makes
+them hard to diagnose together.
+
+## Open questions
+
+1. **Path translation:** Is `WINEPREFIX` reliably set inside the Bottles Flatpak
+   sandbox? If not, should `scripts/install.sh` write the detected prefix/paths
+   into a config file, or should the mod keep raw Unix string settings?
+2. **Helper packaging:** Can the extracted helper be made executable reliably
+   after a `.geode` install, or should it stay at a dedicated install path?
+3. **Force TPS:** Should it remain on by default, or become opt-in to reduce the
+   scheduler hook's compatibility surface?
+4. **Public API:** Is a stable recorder API needed by other mods, or are events
+   enough?
+5. **Path setting types:** Confirm the Geode 6.0.0 `file`/`folder` value type
+   before changing `RecorderSettings` and `SessionOverrides`.
+
+## Related documentation
+
+- `docs/mods/settings.md` — settings types, path prefixes, `enable-if`, titles
+- `docs/mods/resources.md` — bundling arbitrary files
+- `docs/mods/guidelines-tips.md` — filesystem, exceptions, `dynamic_cast`,
+  hooking red flags, Geode directory helpers
+- `docs/tutorials/fields.md` — replacing globals with per-instance fields
+- `docs/tutorials/hookpriority.md` — hook ordering and before/after priorities
+- `docs/tutorials/events.md` — events, listeners, thread-safe events
+- `docs/tutorials/async.md` — coroutines, `TaskHolder`, `arc::TcpStream`,
+  `ARC_FEATURE_NET`
+- `docs/tutorials/buttons.md` — `CCMenuItemExt` and lambda callbacks
+- `docs/tutorials/nodetree.md` — string IDs
+- `docs/tutorials/positioning.md`, `docs/tutorials/layouts.md` — UI placement
+- `docs/tutorials/utils.md` — `utils::file`, path/string helpers
+- `docs/tutorials/migrate-v6.md` — `asp::fs`, encoding, native binary paths
+- `docs/getting-started/sdk.md` — SDK and CPM cache setup
+- `docs/mods/configuring.md` — `mod.json` metadata, links, issues, tags
