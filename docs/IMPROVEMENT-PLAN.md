@@ -88,15 +88,19 @@ now quotes every argument and `README.md` says spaces and metacharacters work.
 4. Bundle the helper:
    - Add the helper to `mod/resources/` and declare it under
      `resources.files` in `mod/mod.json`.
-   - Update `scripts/install.sh` to ensure the extracted helper is executable
-     (`chmod 0755`) after Geode installs the `.geode`.
+   - Geode 6.0.0 extracts package entries by writing their bytes, without
+     preserving executable permissions. After resolving the extracted helper
+     path at runtime, set its executable bit (`chmod 0755`) before launching it
+     and report a clear error if that fails.
    - Confirm the Geode v6 native-binary layout: the migration guide says native
      binaries moved from `resources/<modid>/binaries` to `binaries`; use
      `resources.files` for an executable helper rather than assuming it behaves
      like a linked DLL.
-   - If bundling is not feasible yet, have `scripts/install.sh` write the
-     detected helper and output paths into a Geode saved value or config file,
-     and use those as first-run defaults instead of `/home/wing`.
+   - Keep the dedicated installer-managed helper path as a fallback if runtime
+     permission changes fail on the extracted-resource filesystem.
+   - Have `scripts/install.sh` save the detected helper and output paths into a
+     Geode saved value or config file and use those as first-run defaults
+     instead of `/home/wing`.
 
 5. Fix setting descriptions:
    - `helper-path`: remove "Must not contain spaces".
@@ -301,12 +305,9 @@ so this hook is active for every recording.
    storing three `std::function` callbacks. Events are thread-safe in Geode v6,
    but UI listeners must still hop to the main thread.
 
-4. Optional: publish a small API for other mods:
-   - Add an `api.headers` section to `mod.json`.
-   - Export query/start/stop functions with `GEODE_EVENT_EXPORT`, following the
-     dependencies tutorial.
-   - Keep the API optional and versioned; do not make other mods depend on
-     internal recorder types.
+4. Do not publish a public recorder control/query API for now. Lifecycle events
+   are sufficient for notifications; revisit an API only if another mod has a
+   concrete integration need.
 
 ### Acceptance criteria
 
@@ -315,15 +316,12 @@ so this hook is active for every recording.
 - The button and menu are discoverable by string ID.
 - No `dynamic_cast` remains in playtest code.
 - Recording notifications still fire on the main thread.
-- If an API is added, a sample consumer in the playtest harness can query
-  `isRecording()` and start/stop a session.
 
 ### Verification
 
 - Open a level info screen repeatedly.
 - Start via REC, stop via keybind, start via keybind.
 - Run playtests with the button-probe assertions.
-- If an API is added, build a small test consumer or use the harness.
 
 ---
 
@@ -445,19 +443,29 @@ Do not combine Phase 1 and Phase 5 in one change. Path conversion bugs and async
 socket bugs produce very similar symptoms (helper fails to start), which makes
 them hard to diagnose together.
 
-## Open questions
+## Decisions and checks
 
-1. **Path translation:** Is `WINEPREFIX` reliably set inside the Bottles Flatpak
-   sandbox? If not, should `scripts/install.sh` write the detected prefix/paths
-   into a config file, or should the mod keep raw Unix string settings?
-2. **Helper packaging:** Can the extracted helper be made executable reliably
-   after a `.geode` install, or should it stay at a dedicated install path?
-3. **Force TPS:** Should it remain on by default, or become opt-in to reduce the
-   scheduler hook's compatibility surface?
-4. **Public API:** Is a stable recorder API needed by other mods, or are events
-   enough?
-5. **Path setting types:** Confirm the Geode 6.0.0 `file`/`folder` value type
-   before changing `RecorderSettings` and `SessionOverrides`.
+1. **Path discovery:** Prefer having `scripts/install.sh` save the detected
+   helper and output paths as first-run settings. A read-only `cmd.exe /c set`
+   query in the `GD Temp Path Test` Bottles bottle exposed `WINEPREFIX` to the
+   Windows process, pointing at that bottle's prefix. Keep runtime prefix
+   discovery as a useful fallback, but do not make first-run configuration
+   depend on it alone.
+2. **Helper packaging:** Package the helper as a resource if desired, then
+   resolve its extracted path and set executable permissions at runtime before
+   spawning it. Geode 6.0.0's extraction path writes bytes and does not preserve
+   executable mode, so an installer `chmod` cannot prepare a resource that is
+   extracted later. Keep the dedicated installer-managed helper as a fallback
+   if runtime permission changes fail.
+3. **Force TPS:** Keep `force-tps` enabled by default. Preserve its current
+   behavior while making the scheduler hook's ordering and compatibility
+   constraints explicit.
+4. **Public API:** Do not add a public API for other mods. Recorder lifecycle
+   events are enough for notifications; revisit only for a concrete consumer.
+5. **Path setting types:** Geode 6.0.0 SDK headers define file settings with
+   `asp::fs::Path` values and `asp::fs::PathView` views. Use
+   `getSettingValue<asp::fs::Path>` for `file`/`folder` settings, then convert
+   explicitly when filling the recorder's string fields.
 
 ## Related documentation
 
