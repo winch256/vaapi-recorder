@@ -949,6 +949,10 @@ def verify(
     if expected_ok:
         checks.add("log has no recorder error", "Recorder error:" not in log_text)
         checks.add("log has no recorder failure", "Recorder failed:" not in log_text)
+    checks.add(
+        "log has no hook priority failures",
+        re.search(r"Failed to set .* hook priority", log_text) is None,
+    )
     checks.add("job file consumed", job_consumed)
     output = Path(report["outputPath"]) if report and report.get("outputPath") else None
 

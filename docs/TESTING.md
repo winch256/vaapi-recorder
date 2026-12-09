@@ -275,3 +275,20 @@ the resulting video for orientation and shader/visual regressions.
 * Settings changes take effect on the next recording without restarting GD.
 * `h264_vaapi`/`hevc_vaapi` are no longer selectable; only AV1 appears in settings and helper validation.
 * Quality/speed presets no longer appear; the direct encoder settings do.
+* Force-TPS on/off cases (`force-tps-on`, `force-tps-off`) still pass. Compare
+  frame count and duration against the previous release before accepting a
+  hook-priority change.
+* With EclipseMenu installed, enable Speedhack (for example 2x) and TPS Bypass,
+  then record and stop normally. The preview may run faster, but the recording
+  must track simulation time, finish cleanly, and leave no stuck accumulator.
+  Do not run EclipseMenu's internal recorder at the same time: both recorders
+  rewrite scheduler `dt`, and ordering can only make that deterministic, not
+  compatible.
+* Check the documented order in `docs/ARCHITECTURE.md`: scheduler first,
+  `GJBaseGameLayer::update` last, `ShaderLayer::visit` last, and PlayLayer/
+  PlayerObject lifecycle hooks first. The EclipseMenu before/after anchors are
+  optional; the named `Priority::First`/`Last` fallbacks must remain.
+* The Geode log must not contain `Failed to set ... hook priority` from this
+  mod. That warning means a hook-name string in `onModify` no longer matches
+  Geode's generated `[GEODE_MODIFY_NAME]`; the priority silently stayed at
+  `Normal`.

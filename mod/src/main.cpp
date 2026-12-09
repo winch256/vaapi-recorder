@@ -560,7 +560,41 @@ $on_game(Loaded) {
         });
 }
 
+// Hook ordering policy
+//
+// The named First/Last priorities provide a deterministic order when no other
+// mod is installed. The before/after relationships against the optional
+// EclipseMenu are soft anchors: they keep that order explicit when EclipseMenu
+// is loaded and its priorities change. EclipseMenu 1.10.2 hooks every path
+// below (speedhack, TPS bypass, internal recorder, and visit/transform fixes),
+// but this mod must keep working without it, so the anchors never become a
+// dependency. Do not replace either layer with raw priority numbers or
+// Priority arithmetic.
 class $modify(SchedulerHook, cocos2d::CCScheduler) {
+    static void onModify(auto& self) {
+        auto const name = "cocos2d::CCScheduler::update";
+
+        // Force-TPS owns the outer scheduler loop: every fixed 1/240 s substep
+        // below calls the original, so speedhacks, frame limiters, and other
+        // scheduler hooks all see the same substeps as vanilla update targets.
+        // First is the generic guarantee; the anchor is what actually gets us
+        // ahead of EclipseMenu's FrameStepper, which hooks the scheduler at
+        // FIRST_HOOK_PRIORITY (-0x500000), earlier than the named First value.
+        if (!self.setHookPriorityPre(name, Priority::First)) {
+            log::warn("Failed to set {} hook priority", name);
+        }
+        // EclipseMenu is an optional compatibility anchor, not a dependency.
+        // setHookPriorityBeforePre returns Err when it is absent, which is
+        // normal and leaves the Priority::First fallback in place.
+        (void)self.setHookPriorityBeforePre(name, "eclipse.eclipse-menu");
+
+        // This hook cannot be replaced by scheduleSelector. Selectors are
+        // processed after all update targets, and a selector can only run its
+        // own callback; it cannot replace dt for the other update targets. A
+        // selector that calls the scheduler again would also recurse. Force-TPS
+        // must wrap the whole scheduler pass.
+    }
+
     void update(float dt) {
         auto& recorder = Recorder::get();
         if (!recorder.isRecording() || !recorder.forceTps()) {
@@ -609,6 +643,29 @@ class $modify(GameLayerHook, GJBaseGameLayer) {
         float m_extraTime = 0.f;
         float m_lastFrameTime = 0.f;
     };
+
+    static void onModify(auto& self) {
+        auto const name = "GJBaseGameLayer::update";
+
+        // Run after other update hooks, immediately before the vanilla
+        // simulation body. This keeps frame pacing on the dt that actually
+        // reaches the simulation even when a speedhack/physics mod scales dt or
+        // calls the original more than once. The capture still happens before
+        // vanilla update and before render, so the FBO point is unchanged.
+        //
+        // Do not move this tick to scheduleSelector. Cocos processes update
+        // targets before selector timers, so a selector would run after the
+        // current simulation tick and capture the next tick's state instead of
+        // the state the current frame renders.
+        if (!self.setHookPriorityPre(name, Priority::Last)) {
+            log::warn("Failed to set {} hook priority", name);
+        }
+        // Optional EclipseMenu anchor; absent is normal. The absolute
+        // Priority::Last fallback already runs after ordinary gameplay hooks;
+        // the anchor also puts us after EclipseMenu's SAFE-priority TPS and
+        // recorder update hooks, so capture sees their final dt.
+        (void)self.setHookPriorityAfterPre(name, "eclipse.eclipse-menu");
+    }
 
     void update(float dt) {
         // Fallback in case the scene-transition hook runs before PlayLayer::get()
@@ -707,6 +764,32 @@ void resetLayerCaptureTiming(GJBaseGameLayer* layer) {
 } // namespace
 
 class $modify(PlayLayerHook, PlayLayer) {
+    static void onModify(auto& self) {
+        // These lifecycle hooks are outermost (lowest priority): First makes
+        // our pre-code run before, and our post-code run after, every other
+        // mod's handler. Death/checkpoint bookkeeping must happen before
+        // another mod can trigger a respawn, while level-done and capture
+        // timing resets must happen after their completion/reset handlers
+        // return. onEnterTransitionDidFinish() therefore starts a pending REC
+        // session only once level setup is complete, and onQuit() stops
+        // recording before other teardown runs.
+        for (auto const name : {
+                 "PlayLayer::onEnterTransitionDidFinish",
+                 "PlayLayer::onQuit",
+                 "PlayLayer::levelComplete",
+                 "PlayLayer::loadFromCheckpoint",
+                 "PlayLayer::resetLevel",
+             }) {
+            if (!self.setHookPriorityPre(name, Priority::First)) {
+                log::warn("Failed to set {} hook priority", name);
+            }
+            // Optional EclipseMenu anchor; absent is normal and leaves the
+            // absolute Priority::First fallback in place. The anchor keeps us
+            // ahead of its SAFE/very-early lifecycle hooks when it is loaded.
+            (void)self.setHookPriorityBeforePre(name, "eclipse.eclipse-menu");
+        }
+    }
+
     void onEnterTransitionDidFinish() {
         PlayLayer::onEnterTransitionDidFinish();
         consumePendingRecord();
@@ -755,6 +838,18 @@ class $modify(PlayLayerHook, PlayLayer) {
 };
 
 class $modify(PlayerDeathHook, PlayerObject) {
+    static void onModify(auto& self) {
+        auto const name = "PlayerObject::playerDestroyed";
+
+        // Mark the death before other death hooks run so a subsequent reset in
+        // the same tick still discards the failed attempt. Optional EclipseMenu
+        // anchor; absent is normal and leaves Priority::First in place.
+        if (!self.setHookPriorityPre(name, Priority::First)) {
+            log::warn("Failed to set {} hook priority", name);
+        }
+        (void)self.setHookPriorityBeforePre(name, "eclipse.eclipse-menu");
+    }
+
     void playerDestroyed(bool noEffects) {
         auto& recorder = Recorder::get();
         if (recorder.isRecording()) {
@@ -768,6 +863,20 @@ class $modify(PlayerDeathHook, PlayerObject) {
 };
 
 class $modify(ShaderLayerHook, ShaderLayer) {
+    static void onModify(auto& self) {
+        auto const name = "ShaderLayer::visit";
+
+        // Apply the capture-only Y-flip as the innermost visit hook, after
+        // other mods have finished adjusting the shader layer's transform. The
+        // flip then wraps only the original draw, so scaling/transform fixes
+        // compose instead of being overwritten. Optional EclipseMenu anchor;
+        // absent is normal and leaves Priority::Last in place.
+        if (!self.setHookPriorityPre(name, Priority::Last)) {
+            log::warn("Failed to set {} hook priority", name);
+        }
+        (void)self.setHookPriorityAfterPre(name, "eclipse.eclipse-menu");
+    }
+
     void visit() {
         // Capture renders the scene with an inverted-Y projection so the
         // bottom-up glReadPixels rows come out upright. Shader layers draw
@@ -776,9 +885,13 @@ class $modify(ShaderLayerHook, ShaderLayer) {
         // a scope guard inside captureFrame(), so the normal on-screen visit is
         // left alone and the player can see the game normally while recording.
         if (Recorder::get().isCapturing()) {
-            setScaleY(-1);
+            // Preserve any scale/transform another visit hook established;
+            // negating it keeps their composition intact instead of assuming
+            // the layer was at scale 1.
+            float const originalScaleY = getScaleY();
+            setScaleY(-originalScaleY);
             ShaderLayer::visit();
-            setScaleY(1);
+            setScaleY(originalScaleY);
             return;
         }
         ShaderLayer::visit();

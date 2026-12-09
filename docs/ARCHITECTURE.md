@@ -75,6 +75,43 @@ early return cannot leave it set. The force-TPS accumulator is also in
 `Recorder` because `CCScheduler` is a `CCObject` rather than a `CCNode`, so
 Geode cannot attach `Fields` to it.
 
+### Hook ordering
+
+Hook priorities are explicit in `onModify` so capture order does not depend on
+registration order. The named `Priority::First`/`Last` values give a
+deterministic order when no other mod is installed; optional before/after
+relationships against `eclipse.eclipse-menu` keep that order explicit when
+EclipseMenu (1.10.2) is loaded. EclipseMenu is a compatibility anchor only, not
+a dependency: if it is absent, the before/after call returns `Err` and the named
+fallback remains.
+
+* `CCScheduler::update` runs first (`Priority::First`, before EclipseMenu).
+  The EclipseMenu anchor is load-bearing here: its FrameStepper hooks the
+  scheduler at `FIRST_HOOK_PRIORITY` (`-0x500000`), far earlier than the named
+  `Priority::First` (`-3000`), and the before relationship moves this hook ahead
+  of it. Force-TPS must wrap the whole scheduler pass: a `scheduleSelector`
+  callback runs after all update targets and cannot replace `dt` for them. The
+  hook is active only while `isRecording() && forceTps()`, and the accumulator
+  resets whenever either condition is false or a level resets.
+* `GJBaseGameLayer::update` runs last before the vanilla simulation body
+  (`Priority::Last`, after EclipseMenu). Capture therefore sees the final `dt`
+  that reaches the simulation, including speedhack/TPS-bypass scaling, while
+  still happening before the current tick is simulated and before render. A
+  scheduled selector would run after the current update target and shift
+  capture one simulation tick later, so this stays a hook.
+* `ShaderLayer::visit` runs last (`Priority::Last`, after EclipseMenu) so the
+  capture-only Y-flip is the innermost transform around the original draw.
+  Other mods' scale/transform fixes still compose, and the original scale is
+  restored even if it was not 1.
+* `PlayLayer` lifecycle hooks and `PlayerObject::playerDestroyed` run first
+  (`Priority::First`, before EclipseMenu). Death/checkpoint marks happen before
+  another mod can trigger a respawn, and level-done/timing resets or recording
+  stops happen after other completion/reset/quit handlers return.
+
+Ordering can make concurrent hooks deterministic, not compatible: running a
+second internal recorder that also rewrites scheduler `dt` at the same time is
+still unsupported.
+
 ## Capture path (adapted from EclipseMenu)
 
 1. `start()` allocates a bounded ring of `Frame Queue Depth` RGBA buffers (default 3), an FBO with an RGBA8 texture, and (when `use-pbo` is on) a 3-buffer pixel-pack-buffer ring. It returns as soon as that main-thread preparation is done; the helper launch and socket handshake run on the lifecycle worker. Frames are not captured until the session reaches `Recording`.

@@ -530,6 +530,9 @@ the helper writes no sidecar. The harness records the path in `report.json` as
   resolutions.
 * REC button and notification visual polish.
 * First-run/installer UX.
+* Third-party mod interactions, including scheduler/speedhack ordering with
+  EclipseMenu or another internal recorder. The automated matrix runs without
+  third-party mods installed; use the compatibility checks in `docs/TESTING.md`.
 * Other GPUs, drivers, Wine/Bottles versions, and network conditions.
 
 Golden-frame comparison downsamples a configured video frame to RGB and checks its

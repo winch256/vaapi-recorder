@@ -1,6 +1,6 @@
 # Docs-Driven Improvement Plan
 
-Status: Phases 1–2 complete; Phases 3–6 proposed.
+Status: Phases 1–3 complete; Phases 4–6 proposed.
 
 This plan lists changes to the VAAPI Recorder mod that are directly motivated by
 the Geode documentation in `gd-mod-workspace/docs`. It is intentionally ordered
@@ -272,6 +272,7 @@ The existing `death-discard`, `multi-discard`, `manual-restart`,
 
 **Priority:** high
 **Risk:** medium (can break other mods if priorities are chosen poorly)
+**Status:** complete
 **Primary docs:** `tutorials/hookpriority.md`, `mods/guidelines-tips.md`
 
 ### Problem
@@ -326,6 +327,40 @@ so this hook is active for every recording.
 - Record with `force-tps` on and off.
 - Test with a speedhack or gameplay mod that also hooks scheduler/update paths.
 - Compare frame counts and timing statistics before/after the change.
+
+### Outcome
+
+Implemented in `mod/src/main.cpp`; the ordering is described in
+`docs/ARCHITECTURE.md`.
+
+- `SchedulerHook`, `GameLayerHook::update`, `ShaderLayerHook::visit`, the
+  `PlayLayerHook` lifecycle hooks, and `PlayerDeathHook` now have `onModify`
+  blocks. No other hook gained a priority.
+- Each block uses a named `Priority::First`/`Last` fallback plus an optional
+  `setHookPriorityBeforePre`/`setHookPriorityAfterPre` relationship to
+  `eclipse.eclipse-menu`. EclipseMenu 1.10.2 was checked and hooks all of these
+  paths (speedhack, TPS bypass, internal recorder, and transform/visit fixes),
+  so it is a useful anchor. The relationship is soft: the mod still loads and
+  keeps the named fallback when EclipseMenu is absent, and no dependency was
+  added.
+- The scheduler hook stays. A scheduled selector runs after all update targets
+  and cannot replace `dt` for them, so it cannot implement force-TPS. The hook
+  is still gated to `isRecording() && forceTps()`, and the accumulator resets
+  whenever that gate is false or a level resets.
+- Capture stays on `GJBaseGameLayer::update`. A selector would run after the
+  current simulation tick and capture the next tick's state instead of the
+  state the current frame renders.
+- The shader Y-flip now negates and restores the scale it finds instead of
+  assuming scale 1, so other transform hooks compose.
+- The playtest runner now fails a case if the Geode log contains
+  `Failed to set ... hook priority`, so a future hook-name mismatch cannot pass
+  silently at the default `Normal` priority.
+- Verified with the full in-game matrix (29 cases, including `force-tps-on` and
+  `force-tps-off`): all pass, and the force-TPS cross-check reports the same
+  frame count (444) and duration (7.400 s) with force-TPS on and off, matching
+  the pre-change runs. The speedhack/TPS-bypass interaction with a live
+  EclipseMenu install remains a manual check because EclipseMenu forces its
+  speedhack off at startup; the procedure is in `docs/TESTING.md`.
 
 ---
 
@@ -491,7 +526,7 @@ possible, because it is the highest-risk change in the plan.
 |---|---|---|---|---|
 | 1. Portable paths/packaging | Medium | Medium | First | Complete |
 | 2. State ownership | Medium | Low-medium | Second | Complete |
-| 3. Hook compatibility | Medium | Medium | Third | Proposed |
+| 3. Hook compatibility | Medium | Medium | Third | Complete |
 | 4. UI/API/events | Medium | Low | Fourth | Proposed |
 | 5. Async IPC | Large | High | Only after 1–4 are stable | Proposed |
 | 6. Small improvements | Small | Low | Interleave with other phases | Proposed |
