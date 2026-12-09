@@ -156,6 +156,22 @@ With GD running in the bottle, start a recording and check:
 
 ## 5. In-game capture
 
+### First-run and path checks
+
+* Fresh bottle: install with `scripts/install.sh`, do not edit any path setting,
+  and record. Confirm the bundled helper is used, `install-defaults.json` was
+  written under `geode/config/wing.vaapi-recorder/`, and the MP4 appears in the
+  installer-created output folder.
+* Delete `install-defaults.json` and record again. Confirm the mod falls back to
+  the bundled helper and `{mod_save_dir}/renders` without editing settings.
+* Set the helper and output paths to folders containing spaces and `&`. Confirm
+  the exact paths reach the helper and recording still works.
+* Set the helper path to a missing file: the start is refused immediately with a
+  "Helper not found ..." notification instead of a socket timeout. An
+  unsupported UNC path reports a conversion error the same way.
+* Make the output folder read-only: starting a take reports the directory error
+  instead of failing later during finalization.
+
 ### Async start/cancel/overlap checks
 
 Enable **Debug Timing** for the first two checks. The new `Start request` row is the

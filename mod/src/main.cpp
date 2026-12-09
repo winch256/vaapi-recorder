@@ -24,10 +24,12 @@
 #include <cmath>
 #include <random>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "recorder.hpp"
 #include "recording_session.hpp"
+#include "sandbox_path.hpp"
 #ifdef VAAPI_PLAYTEST
 #include "playtest.hpp"
 #endif
@@ -55,6 +57,16 @@ int64_t intSetting(char const* key) {
 
 std::string stringSetting(char const* key) {
     return Mod::get()->getSettingValue<std::string>(key);
+}
+
+/// File and folder settings are stored as `asp::fs::Path` in Geode 6.
+std::string pathSetting(char const* key) {
+    return Mod::get()->getSettingValue<asp::fs::Path>(key).string();
+}
+
+bool settingIsDefault(char const* key) {
+    auto setting = Mod::get()->getSetting(key);
+    return setting && setting->isDefaultValue();
 }
 
 double doubleSetting(char const* key) {
@@ -299,9 +311,59 @@ RecorderSettings buildRecorderSettings(GJGameLevel* level, SessionOverrides cons
     settings.audioPort = settings.port == 65535
         ? static_cast<uint16_t>(settings.port - 1)
         : static_cast<uint16_t>(settings.port + 1);
-    settings.helperPath = overrides.helperPath.value_or(stringSetting("helper-path"));
-    settings.ffmpegPath = overrides.ffmpegPath.value_or(stringSetting("ffmpeg-path"));
-    settings.device = overrides.device.value_or(stringSetting("vaapi-device"));
+    auto recordPathError = [&settings](std::string_view label, std::string const& message) {
+        if (!settings.pathError.empty()) settings.pathError += "; ";
+        settings.pathError += std::string(label) + ": " + message;
+    };
+
+    // Helper: a fresh install uses the copy extracted from the .geode. The
+    // setting default points at {mod_resources_dir}, which Geode resolves to the
+    // temporary unzip directory; after extraction the file actually lives in
+    // Mod::getResourcesDir(). Prefer that real location and keep the
+    // installer-managed helper as an executable-bit fallback.
+    std::string helperRaw;
+    if (overrides.helperPath) {
+        helperRaw = *overrides.helperPath;
+    } else if (settingIsDefault("helper-path")) {
+        auto resource = Mod::get()->getResourcesDir() / "vaapi-recorder-helper";
+        if (auto converted = toSandboxPath(resource.string()); converted.isOk()) {
+            settings.helperPath = converted.unwrap();
+        }
+        if (auto seeded = installDefault("helperPath")) {
+            if (auto converted = toSandboxPath(*seeded); converted.isOk() &&
+                converted.unwrap() != settings.helperPath) {
+                settings.helperFallbackPath = converted.unwrap();
+            }
+        }
+        if (settings.helperPath.empty()) helperRaw = pathSetting("helper-path");
+    } else {
+        helperRaw = pathSetting("helper-path");
+    }
+    if (settings.helperPath.empty() && !helperRaw.empty()) {
+        if (auto converted = toSandboxPath(helperRaw); converted.isOk()) {
+            settings.helperPath = converted.unwrap();
+        } else {
+            recordPathError("Helper path", converted.unwrapErr());
+        }
+    }
+    if (settings.helperPath.empty() && settings.helperFallbackPath.empty() &&
+        helperRaw.empty()) {
+        recordPathError("Helper path", "the bundled helper could not be resolved");
+    }
+
+    auto ffmpegRaw = overrides.ffmpegPath.value_or(stringSetting("ffmpeg-path"));
+    if (auto converted = toSandboxPath(ffmpegRaw); converted.isOk()) {
+        settings.ffmpegPath = converted.unwrap();
+    } else {
+        recordPathError("ffmpeg path", converted.unwrapErr());
+    }
+
+    auto deviceRaw = overrides.device.value_or(stringSetting("vaapi-device"));
+    if (auto converted = toSandboxPath(deviceRaw); converted.isOk()) {
+        settings.device = converted.unwrap();
+    } else {
+        recordPathError("VAAPI device", converted.unwrapErr());
+    }
     settings.sessionLog = overrides.sessionLog.value_or("");
 
     std::random_device random;
@@ -309,13 +371,36 @@ RecorderSettings buildRecorderSettings(GJGameLevel* level, SessionOverrides cons
     if (settings.token == 0) settings.token = 1;
 
     if (overrides.output) {
-        settings.output = *overrides.output;
+        if (auto converted = toSandboxPath(*overrides.output); converted.isOk()) {
+            settings.output = converted.unwrap();
+        } else {
+            recordPathError("Output path", converted.unwrapErr());
+        }
     } else {
-        auto name = sanitizeLevelName(level ? level->m_levelName : std::string("level"));
-        auto id = level ? level->m_levelID.value() : 0;
-        auto directory = overrides.outputDirectory.value_or(stringSetting("output-directory"));
-        while (!directory.empty() && directory.back() == '/') directory.pop_back();
-        settings.output = directory + "/" + name + "_" + std::to_string(id) + ".mp4";
+        std::string outputDirectory;
+        if (overrides.outputDirectory) {
+            outputDirectory = *overrides.outputDirectory;
+        } else if (settingIsDefault("output-directory")) {
+            // install.sh seeds the folder it created so a fresh bottle does not
+            // depend on the game's save directory being writable.
+            if (auto seeded = installDefault("outputDirectory")) {
+                outputDirectory = *seeded;
+            } else {
+                outputDirectory = pathSetting("output-directory");
+            }
+        } else {
+            outputDirectory = pathSetting("output-directory");
+        }
+
+        if (auto converted = toSandboxPath(outputDirectory); converted.isOk()) {
+            auto name = sanitizeLevelName(level ? level->m_levelName : std::string("level"));
+            auto id = level ? level->m_levelID.value() : 0;
+            auto directory = converted.unwrap();
+            while (!directory.empty() && directory.back() == '/') directory.pop_back();
+            settings.output = directory + "/" + name + "_" + std::to_string(id) + ".mp4";
+        } else {
+            recordPathError("Output directory", converted.unwrapErr());
+        }
     }
     return settings;
 }

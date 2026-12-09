@@ -3,6 +3,15 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
 echo "==> Building Win64 Geode mod in container"
+if [ ! -f "$HELPER_BUILD" ]; then
+    echo "Missing native helper: $HELPER_BUILD" >&2
+    echo "Run ./container/build-helper.sh first (or ./container/build-all.sh)." >&2
+    exit 1
+fi
+# The .geode bundles the helper so a fresh install needs no manual path setup.
+mkdir -p "$RECORDER_ROOT/mod/resources"
+install -m 0755 "$HELPER_BUILD" "$RECORDER_ROOT/mod/resources/vaapi-recorder-helper"
+
 # Always set the option explicitly: reusing a build directory that was once
 # configured with ON must not leak the harness into a normal release build.
 if [ "${VAAPI_PLAYTEST:-0}" = "1" ]; then

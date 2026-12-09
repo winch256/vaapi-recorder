@@ -24,6 +24,8 @@ cd ~/gd-mod-workspace/vaapi-recorder
 
 Use the small **REC** button at the top-left of a level's info screen to start playing and recording in one click. In a level, **Ctrl+Shift+R** resets to the beginning and starts recording; pressing it again stops and finalizes the video.
 
+On a fresh install, recording works without editing any path settings. The `.geode` bundles the native helper, and the installer saves the detected helper/output paths as first-run fallbacks in `geode/config/wing.vaapi-recorder/install-defaults.json`. Path settings are Linux paths inside the Bottles sandbox; the mod also accepts `Z:\...` or `C:\...` paths and converts them for the helper.
+
 ## Current behavior
 
 * **Capture/encoding:** Records the game's real framebuffer through an FBO, with a 3-buffer PBO ring that issues `glReadPixels` asynchronously and copies the completed frame on the next tick (synchronous `glReadPixels` remains an opt-out fallback). The frames are encoded as AV1 with VAAPI (`av1_vaapi`) through a native helper launched by Wine `start /unix`, and the finalized MP4 is copied from `/dev/shm` to storage only after ffmpeg succeeds.
@@ -38,7 +40,7 @@ Use the small **REC** button at the top-left of a level's info screen to start p
 * **Music-end mode tracks music, not effects:** The level-complete fanfare is an effect. If the level song is still playing, music-end mode captures the tail naturally; if the song already ended, auto-stop falls back to the end-screen delay.
 * **FLAC in MP4:** ffmpeg/VLC handle it, but some older players may not.
 * **Force TPS cost:** It uses fixed 240 Hz real-time substeps, so speed stays correct, but the PBO copy plus extra simulation can still reduce performance. Disable it, disable **Async PBO Readback**, or lower frame queue depth if needed.
-* **Paths:** Helper and output paths may contain spaces and shell metacharacters; the mod passes them through a generated `Z:\tmp` bootstrap script rather than the `start /unix` command line. Very long paths are still limited by the sandbox filesystem.
+* **Paths:** Path settings are Linux paths inside the Bottles sandbox. `Z:\...` and `C:\...` paths are converted automatically, and helper/output paths may contain spaces and shell metacharacters; the mod passes them through a generated `Z:\tmp` bootstrap script rather than the `start /unix` command line. Very long paths are still limited by the sandbox filesystem.
 * **Windows/Wine only:** The mod is a Geode Windows DLL; the helper is a native Linux ELF inside the Bottles sandbox.
 
 ## Layout
@@ -61,7 +63,7 @@ Use the small **REC** button at the top-left of a level's info screen to start p
 ## Build/install details
 
 * Builds with `ghcr.io/geode-sdk/geode:windows` through Podman; no local compiler needed.
-* The helper is launched by the Windows mod via Wine `start /unix`. It bundles libstdc++/libgcc but uses sandbox glibc — a fully static binary gets SIGSYS in this setup.
+* The helper is bundled in the `.geode` (staged from `helper/bin/` by `build-mod.sh`); `scripts/install.sh` also keeps an installer-managed copy as a fallback. It is launched by the Windows mod via Wine `start /unix`. It bundles libstdc++/libgcc but uses sandbox glibc — a fully static binary gets SIGSYS in this setup.
 * Encoding runs inside the Bottles sandbox using its ffmpeg and `/dev/dri/renderD128`.
 * Video IPC uses `ipc-port` (27183 by default); PCM uses the adjacent port (27184).
 * `container/env.sh` centralizes bottle paths; update it if your bottle path differs.

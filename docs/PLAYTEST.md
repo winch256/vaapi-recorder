@@ -542,8 +542,9 @@ a tolerance for AV1 encode variation.
 * **Bottle isolation:** use the dedicated test bottle; the runner defaults to it
   and warns when pointed at the normal bottle. Explicit `PLAYTEST_BOTTLE_*` or
   `BOTTLE_*` variables override the default.
-* **Space-free paths:** keep playtest and output paths free of spaces; they are
-  passed through Wine's `start /unix` path.
+* **Paths with spaces:** playtest and output paths may contain spaces; the mod
+  shell-quotes them in the generated `/tmp` launch script, so the space-free
+  `start /unix` command line is unaffected.
 * **Release builds:** `VAAPI_PLAYTEST` stays `OFF` for normal installs. After
   playtest runs, rebuild and reinstall without the flag.
 * **Noisy performance:** the auto levels are functional smoke tests. Use real

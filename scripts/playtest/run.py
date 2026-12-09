@@ -242,8 +242,9 @@ def preflight(args) -> None:
         log("warning: this is the normal bottle; set PLAYTEST_BOTTLE_PATH or "
             "BOTTLE_PATH to use the dedicated test bottle")
     if args.build:
-        run_script("container/build-mod.sh", {"VAAPI_PLAYTEST": "1"})
+        # The mod package bundles the helper, so build the helper first.
         run_script("container/build-helper.sh")
+        run_script("container/build-mod.sh", {"VAAPI_PLAYTEST": "1"})
     if args.install:
         run_script("scripts/install.sh")
 

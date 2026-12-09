@@ -1,6 +1,7 @@
 #include "recorder.hpp"
 
 #include "audio.hpp"
+#include "sandbox_path.hpp"
 #include "timing.hpp"
 
 #include <Geode/cocos/include/CCProtocols.h>
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <string_view>
 #include <thread>
 
 namespace vaapi_recorder {
@@ -21,6 +23,98 @@ using Clock = std::chrono::steady_clock;
 
 double elapsedMs(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+/// Converts every sandbox path and verifies the files the helper needs. This
+/// runs synchronously on the game thread right before a start, so missing
+/// helpers or an unusable output folder become a normal notification instead of
+/// a delayed spawn/IPC timeout on the background worker.
+bool prepareRecorderPaths(RecorderSettings& settings, std::string& error) {
+    if (!settings.pathError.empty()) {
+        error = settings.pathError;
+        return false;
+    }
+
+    auto convert = [&](std::string& value, std::string_view label) {
+        auto result = toSandboxPath(value);
+        if (result.isErr()) {
+            error = std::string(label) + ": " + result.unwrapErr();
+            return false;
+        }
+        value = result.unwrap();
+        return true;
+    };
+
+    if (!convert(settings.helperPath, "Helper path")) return false;
+
+    auto helper = requireSandboxFile(settings.helperPath, "Helper");
+    if (helper.isErr()) {
+        bool usedFallback = false;
+        if (!settings.helperFallbackPath.empty()) {
+            std::string fallback = settings.helperFallbackPath;
+            if (convert(fallback, "Installer helper")) {
+                auto fallbackFile = requireSandboxFile(fallback, "Installer helper");
+                if (fallbackFile.isOk()) {
+                    geode::log::warn(
+                        "Bundled helper unavailable ({}); using installer helper at {}",
+                        helper.unwrapErr(), fallback
+                    );
+                    settings.helperPath = fallback;
+                    usedFallback = true;
+                }
+            }
+        }
+        if (!usedFallback) {
+            error = helper.unwrapErr() +
+                ". Reinstall the mod with scripts/install.sh or set a valid Helper Unix Path.";
+            return false;
+        }
+        settings.helperFallbackPath.clear();
+    } else if (!settings.helperFallbackPath.empty()) {
+        // Only keep a fallback that actually exists; otherwise the chmod retry
+        // in wine_spawn would produce a second, less useful error.
+        std::string fallback = settings.helperFallbackPath;
+        auto convertedFallback = toSandboxPath(fallback);
+        if (convertedFallback.isOk() &&
+            requireSandboxFile(convertedFallback.unwrap(), "Installer helper").isOk()) {
+            settings.helperFallbackPath = convertedFallback.unwrap();
+        } else {
+            settings.helperFallbackPath.clear();
+        }
+    }
+
+    if (!convert(settings.ffmpegPath, "ffmpeg path")) return false;
+    auto ffmpeg = requireSandboxFile(settings.ffmpegPath, "ffmpeg");
+    if (ffmpeg.isErr()) {
+        error = ffmpeg.unwrapErr() + ". Set ffmpeg Path in the mod settings.";
+        return false;
+    }
+
+    if (!convert(settings.device, "VAAPI device")) return false;
+
+    if (settings.output.empty()) {
+        error = "Output path is empty.";
+        return false;
+    }
+    if (!convert(settings.output, "Output path")) return false;
+
+    const auto slash = settings.output.find_last_of('/');
+    if (slash == std::string::npos || slash == 0) {
+        error = "Output path must be inside a folder: " + settings.output;
+        return false;
+    }
+    auto directory = requireSandboxDirectory(
+        settings.output.substr(0, slash), "Output directory"
+    );
+    if (directory.isErr()) {
+        error = directory.unwrapErr();
+        return false;
+    }
+
+    if (!settings.sessionLog.empty()) {
+        if (!convert(settings.sessionLog, "Session log")) return false;
+    }
+    return true;
 }
 
 class ProjectionDelegate : public cocos2d::CCDirectorDelegate {
@@ -709,6 +803,10 @@ void Recorder::lifecycle(std::stop_token stopToken) {
 }
 
 bool Recorder::start(RecorderSettings settings, std::string& error) {
+    if (!prepareRecorderPaths(settings, error)) {
+        return false;
+    }
+
     RecorderState expected = RecorderState::Idle;
     if (!m_state.compare_exchange_strong(expected, RecorderState::Starting,
                                          std::memory_order_acq_rel)) {
@@ -973,6 +1071,7 @@ void Recorder::runSession(std::shared_ptr<Session> session) {
 
     LaunchInfo launch;
     launch.helperPath = session->settings.helperPath;
+    launch.helperFallbackPath = session->settings.helperFallbackPath;
     launch.ffmpegPath = session->settings.ffmpegPath;
     launch.device = session->settings.device;
     launch.output = session->settings.output;

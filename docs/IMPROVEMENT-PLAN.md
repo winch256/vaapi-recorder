@@ -43,9 +43,9 @@ with explicit verification steps.
 `mod/mod.json` hardcodes this machine's Bottles path:
 
 - `helper-path` default:
-  `/home/wing/.var/app/com.usebottles.bottles/data/bottles/bottles/Geometry-Dash/drive_c/geode-recorder/vaapi-recorder-helper`
+  `<bottle-prefix>/drive_c/geode-recorder/vaapi-recorder-helper`
 - `output-directory` default:
-  `/home/wing/.var/app/com.usebottles.bottles/data/bottles/bottles/Geometry-Dash/drive_c/vaapi-recorder-renders`
+  `<bottle-prefix>/drive_c/vaapi-recorder-renders`
 
 The settings also claim spaces are unsupported, while `mod/src/wine_spawn.cpp`
 now quotes every argument and `README.md` says spaces and metacharacters work.
@@ -100,7 +100,7 @@ now quotes every argument and `README.md` says spaces and metacharacters work.
      permission changes fail on the extracted-resource filesystem.
    - Have `scripts/install.sh` save the detected helper and output paths into a
      Geode saved value or config file and use those as first-run defaults
-     instead of `/home/wing`.
+     instead of machine-specific absolute paths.
 
 5. Fix setting descriptions:
    - `helper-path`: remove "Must not contain spaces".
@@ -113,8 +113,7 @@ now quotes every argument and `README.md` says spaces and metacharacters work.
 
 ### Acceptance criteria
 
-- No `/home/wing` or other machine-specific absolute path remains in the
-  repository.
+- No machine-specific absolute path remains in the repository.
 - A fresh bottle can record after installing the `.geode` without manually
   editing `helper-path` or `output-directory`.
 - A path containing spaces works for both the helper and output directory.

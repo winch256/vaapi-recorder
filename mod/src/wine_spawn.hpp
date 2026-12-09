@@ -9,6 +9,9 @@ namespace vaapi_recorder {
 
 struct LaunchInfo {
     std::string helperPath;
+    /// Optional installer-managed helper. Used when the primary helper cannot
+    /// be made executable in the sandbox.
+    std::string helperFallbackPath;
     std::string ffmpegPath;
     std::string device;
     std::string output;

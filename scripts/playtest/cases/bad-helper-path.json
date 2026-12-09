@@ -21,7 +21,7 @@
   "_verify": {
     "ok": false,
     "outcome": "error",
-    "errorContains": ["could not connect to helper"],
+    "errorContains": ["Helper not found"],
     "audio": false,
     "fps": 60,
     "artifacts": "absent",
@@ -32,7 +32,6 @@
     "requireCompletedLevel": false,
     "requireStatus": false,
     "discards": 0,
-    "omitLogMarkers": ["PLAYTEST recording_started"],
-    "logMarkers": ["Recorder error:"]
+    "omitLogMarkers": ["PLAYTEST recording_started"]
   }
 }

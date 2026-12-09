@@ -32,11 +32,17 @@ enum class RecorderState {
 
 struct RecorderSettings : StreamSettings {
     std::string helperPath;
+    /// Installer-managed helper to try if the bundled resource helper cannot be
+    /// made executable. Empty when no fallback was found.
+    std::string helperFallbackPath;
     std::string ffmpegPath;
     std::string device;
     /// Optional helper-side session log. Empty leaves the normal installs
     /// untouched; the playtest harness points this at the result directory.
     std::string sessionLog;
+    /// Populated by buildRecorderSettings when a path setting cannot be
+    /// converted. Recorder::start turns it into a user-facing notification.
+    std::string pathError;
     uint32_t queueDepth = 3;
     bool audioEnabled = true;
     bool debugTiming = false;

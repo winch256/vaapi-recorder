@@ -1,5 +1,6 @@
 # Build artifacts
 mod/build-win/
+mod/resources/vaapi-recorder-helper
 helper/bin/
 *.geode
 *.dll

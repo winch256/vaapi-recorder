@@ -9,6 +9,11 @@
   "developer": "wing",
   "description": "Records Geometry Dash on Wine with a native AV1 VAAPI helper and optional FMOD audio capture.",
   "tags": ["utility", "performance"],
+  "resources": {
+    "files": [
+      "resources/vaapi-recorder-helper"
+    ]
+  },
   "settings": {
     "record-keybind": {
       "type": "keybind",
@@ -129,10 +134,10 @@
       "name": "Native Helper"
     },
     "helper-path": {
-      "type": "string",
+      "type": "file",
       "name": "Helper Unix Path",
-      "description": "Absolute Linux path inside the Bottles sandbox. Must not contain spaces.",
-      "default": "/home/wing/.var/app/com.usebottles.bottles/data/bottles/bottles/Geometry-Dash/drive_c/geode-recorder/vaapi-recorder-helper"
+      "description": "Linux path inside the Bottles/Wine sandbox. The mod converts Z:\\ and C:\\ paths automatically; spaces and shell metacharacters are supported. Leave the default to use the helper bundled with the mod.",
+      "default": "{mod_resources_dir}/vaapi-recorder-helper"
     },
     "ipc-port": {
       "type": "int",
@@ -145,18 +150,20 @@
     "ffmpeg-path": {
       "type": "string",
       "name": "ffmpeg Path (in sandbox)",
+      "description": "Linux path to ffmpeg inside the Bottles/Wine sandbox. Windows-style Z:\\ or C:\\ paths are converted automatically, and spaces are supported.",
       "default": "/usr/bin/ffmpeg"
     },
     "vaapi-device": {
       "type": "string",
       "name": "VAAPI Render Node",
+      "description": "Linux VAAPI render node inside the Bottles/Wine sandbox, usually /dev/dri/renderD128.",
       "default": "/dev/dri/renderD128"
     },
     "output-directory": {
-      "type": "string",
+      "type": "folder",
       "name": "Output Directory (Unix path)",
-      "description": "Directory inside the Bottles sandbox. Keep it free of spaces; the native helper creates it.",
-      "default": "/home/wing/.var/app/com.usebottles.bottles/data/bottles/bottles/Geometry-Dash/drive_c/vaapi-recorder-renders"
+      "description": "Folder inside the Bottles/Wine sandbox for finished MP4s. The mod converts Z:\\ and C:\\ paths automatically and creates the folder when recording starts; spaces are supported.",
+      "default": "{mod_save_dir}/renders"
     }
   }
 }
