@@ -1613,7 +1613,12 @@ void Recorder::runVideoWorker(std::shared_ptr<Session> session) {
         return true;
     };
 
-    while (m_state.load(std::memory_order_acquire) == RecorderState::Recording) {
+    // Exit only when the queue reports Stop, not on a state check here. stop()
+    // flushes the final PBO frame while the state is still Recording, then
+    // flips the state and calls queue.stop(); checking the state at the top of
+    // this loop can observe the flip before stop() and strand that flushed
+    // frame. wait() drains every published message before returning Stop.
+    for (;;) {
         if (!handleDiscard()) return;
 
         FrameQueue::Message message;
