@@ -1,6 +1,6 @@
 # Testing Checklist
 
-Run these after each build, and again after changing protocol, capture, or encoder settings. Current coverage includes the protocol v9/session-hardening work, the frame queue, `/dev/shm` buffering, PBO readback, and audio-first FMOD/FLAC capture.
+Run these after each build, and again after changing protocol, capture, or encoder settings. Current coverage includes the protocol v9/session-hardening work, the frame queue, `/dev/shm` buffering, PBO readback, audio-first FMOD/FLAC capture, portable path conversion, and bundled-helper packaging.
 
 For the automated version of the in-game checks using an embedded auto level, see `docs/PLAYTEST.md` and `scripts/playtest/run.sh`.
 
@@ -164,13 +164,20 @@ With GD running in the bottle, start a recording and check:
   installer-created output folder.
 * Delete `install-defaults.json` and record again. Confirm the mod falls back to
   the bundled helper and `{mod_save_dir}/renders` without editing settings.
-* Set the helper and output paths to folders containing spaces and `&`. Confirm
-  the exact paths reach the helper and recording still works.
+* Set the helper path to a file and the output path to a folder, each containing
+  spaces and `&`. Confirm the exact paths reach the helper and recording still
+  works.
+* Enter the same helper as a `C:\...` path and again as a `Z:\...` path. Both
+  convert to the same sandbox file and record normally.
 * Set the helper path to a missing file: the start is refused immediately with a
   "Helper not found ..." notification instead of a socket timeout. An
-  unsupported UNC path reports a conversion error the same way.
-* Make the output folder read-only: starting a take reports the directory error
-  instead of failing later during finalization.
+  unsupported UNC path or a relative path reports a conversion error the same
+  way.
+* Point the output directory at an existing regular file: starting a take
+  reports that the output directory is not a directory.
+* Point the output directory at a location that cannot be created: starting a
+  take reports the directory creation error instead of failing later during
+  finalization.
 
 ### Async start/cancel/overlap checks
 

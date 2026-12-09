@@ -33,6 +33,7 @@ covers the runtime process/data-flow design.
 ## Why this split
 
 * Geode mods are Windows DLLs; they cannot `fork()`, `exec()`, or call libva directly. Wine's `start /unix` bridges to a native ELF. The mod writes a per-session bootstrap script under the sandbox `/tmp` (`Z:\\tmp` from Wine) so helper/output paths with spaces and shell metacharacters survive the launch; the `start /unix` command line itself stays space-free.
+* The helper is bundled under `resources` in the `.geode`. The mod resolves it through `Mod::getResourcesDir()`, applies `chmod 0755` before launch, and falls back to the installer-managed copy if that fails. Path settings are Linux sandbox paths; `Z:\\` and `C:\\` inputs are converted by `sandbox_path` before they reach the helper.
 * The encoder stays native so it can use the sandbox's ffmpeg and `/dev/dri` without Wine/libva interop.
 * Everything runs **inside** the same Flatpak sandbox, so no host process or extra permission is involved. The Windows mod never opens Unix paths itself; the ack carries the planned path and `FinalStatus` reports the path actually written to storage.
 
@@ -40,9 +41,10 @@ covers the runtime process/data-flow design.
 
 `Recorder` is a single state machine: `Idle -> Starting -> Recording ->
 Finalizing -> Idle`, plus `Aborting`. `start()` does only main-thread work
-(validate the level, snapshot settings, attach the audio DSP, allocate the frame
-ring, create the FBO/projection delegate) and then queues the session to one
-owned lifecycle thread. That thread spawns the helper, connects both loopback
+(validate the level, snapshot settings, convert and validate every sandbox path,
+create the output folder, attach the audio DSP, allocate the frame ring, create
+the FBO/projection delegate) and then queues the session to one owned lifecycle
+thread. That thread spawns the helper, connects both loopback
 sockets, and completes the v9 handshake; only then does the state become
 `Recording` and the started callback fire. `captureFrame()` and the auto-stop
 hooks require `Recording`, so frames and stop timers cannot run during

@@ -1,6 +1,6 @@
 # Docs-Driven Improvement Plan
 
-Status: proposed
+Status: Phase 1 complete; Phases 2–6 proposed.
 
 This plan lists changes to the VAAPI Recorder mod that are directly motivated by
 the Geode documentation in `gd-mod-workspace/docs`. It is intentionally ordered
@@ -35,20 +35,22 @@ with explicit verification steps.
 
 **Priority:** highest
 **Risk:** medium (path translation under Wine)
+**Status:** complete (commit `7b5ff5a`)
 **Primary docs:** `mods/settings.md`, `mods/resources.md`,
 `mods/guidelines-tips.md`, `getting-started/sdk.md`
 
-### Problem
+### Problem (before Phase 1)
 
-`mod/mod.json` hardcodes this machine's Bottles path:
+`mod/mod.json` hardcoded this machine's Bottles path:
 
 - `helper-path` default:
   `<bottle-prefix>/drive_c/geode-recorder/vaapi-recorder-helper`
 - `output-directory` default:
   `<bottle-prefix>/drive_c/vaapi-recorder-renders`
 
-The settings also claim spaces are unsupported, while `mod/src/wine_spawn.cpp`
-now quotes every argument and `README.md` says spaces and metacharacters work.
+The settings also claimed spaces were unsupported, while
+`mod/src/wine_spawn.cpp` already quotes every argument and `README.md` says
+spaces and metacharacters work.
 
 ### Tasks
 
@@ -111,6 +113,26 @@ now quotes every argument and `README.md` says spaces and metacharacters work.
 6. Update `scripts/install.sh` output text and `README.md` to describe the new
    first-run behaviour.
 
+### Outcome
+
+Shipped in `7b5ff5a`:
+
+- `src/sandbox_path.{hpp,cpp}` converts `Z:`/`C:` paths, derives the Wine
+  prefix from `WINEPREFIX`, the loaded mod DLL, or installer defaults, and
+  returns errors instead of throwing.
+- `helper-path`/`output-directory` are `file`/`folder` settings defaulting to
+  `{mod_resources_dir}/vaapi-recorder-helper` and `{mod_save_dir}/renders`;
+  `ffmpeg-path` and `vaapi-device` remain described string settings.
+- The `.geode` bundles the helper under `resources.files`. The launcher
+  `chmod 0755`s it before exec and falls back to the installer-managed helper.
+- `scripts/install.sh` seeds
+  `geode/config/wing.vaapi-recorder/install-defaults.json` with the detected
+  prefix, helper, and output folder.
+- `Recorder::start` converts and validates all paths and creates the output
+  folder before entering `Starting`, so failures arrive as notifications.
+- Setting descriptions, build/README docs, and the `bad-helper-path` playtest
+  expectation were updated.
+
 ### Acceptance criteria
 
 - No machine-specific absolute path remains in the repository.
@@ -122,11 +144,18 @@ now quotes every argument and `README.md` says spaces and metacharacters work.
 
 ### Verification
 
-- Fresh Bottles prefix, default settings, REC button.
-- Custom helper path containing spaces and shell metacharacters.
-- Output directory containing spaces.
-- Non-ASCII output path, if supported by the helper.
-- Missing/unreadable helper binary.
+Verified in the dedicated playtest bottle:
+
+- [x] Fresh install, default settings, bundled helper: `complete-fixed` passed
+  all 50 checks and launched
+  `geode/resources/wing.vaapi-recorder/vaapi-recorder-helper`.
+- [x] Helper path and output directory containing spaces and `&`.
+- [x] Helper supplied as a `C:\...` path and as a `Z:\...` path.
+- [x] Missing helper rejected at start with a "Helper not found" notification.
+- [x] Relative/unconvertible helper path rejected with a conversion error.
+- [x] Default `{mod_save_dir}/renders` and installer-seeded output folders both
+  record and are created automatically.
+- [ ] Non-ASCII output path (not exercised).
 
 ---
 
@@ -429,14 +458,14 @@ possible, because it is the highest-risk change in the plan.
 
 ## Effort and sequencing
 
-| Phase | Effort | Risk | Suggested order |
-|---|---|---|---|
-| 1. Portable paths/packaging | Medium | Medium | First |
-| 2. State ownership | Medium | Low-medium | Second |
-| 3. Hook compatibility | Medium | Medium | Third |
-| 4. UI/API/events | Medium | Low | Fourth |
-| 5. Async IPC | Large | High | Only after 1–4 are stable |
-| 6. Small improvements | Small | Low | Interleave with other phases |
+| Phase | Effort | Risk | Suggested order | Status |
+|---|---|---|---|---|
+| 1. Portable paths/packaging | Medium | Medium | First | Complete |
+| 2. State ownership | Medium | Low-medium | Second | Proposed |
+| 3. Hook compatibility | Medium | Medium | Third | Proposed |
+| 4. UI/API/events | Medium | Low | Fourth | Proposed |
+| 5. Async IPC | Large | High | Only after 1–4 are stable | Proposed |
+| 6. Small improvements | Small | Low | Interleave with other phases | Proposed |
 
 Do not combine Phase 1 and Phase 5 in one change. Path conversion bugs and async
 socket bugs produce very similar symptoms (helper fails to start), which makes

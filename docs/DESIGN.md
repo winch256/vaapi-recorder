@@ -4,7 +4,7 @@ Concise design notes: goals, key decisions, status, and risks. For the wire prot
 
 ## Status
 
-**v0.9.1 / protocol v9.** Helper commit semantics/watchdog, async session start, and PBO async readback are complete. Audio-first capture, RAM buffering, discard/abort controls, AV1 VAAPI encoding, and auto-stop modes are in place. A deterministic in-game playtest harness covers the main matrix; manual visual/audio feel checks still matter.
+**v0.9.1 / protocol v9.** Helper commit semantics/watchdog, async session start, PBO async readback, and Phase 1 portable paths/packaging are complete. Audio-first capture, RAM buffering, discard/abort controls, AV1 VAAPI encoding, and auto-stop modes are in place. A deterministic in-game playtest harness covers the main matrix; manual visual/audio feel checks still matter.
 
 ## Goal
 
@@ -15,6 +15,7 @@ Record Geometry Dash 2.2091 inside a Bottles/Wine prefix with a standalone Geode
 | Area | Decision | Why |
 |---|---|---|
 | Helper boundary | Native ELF in the same Bottles sandbox, launched by `start /unix` | Mod is a Windows DLL; helper needs native libva/ffmpeg and `/dev/dri` |
+| Paths | Linux sandbox paths; `Z:`/`C:` inputs are converted and the helper is bundled in the `.geode` | Fresh installs record without editing settings |
 | Codec | AV1 VAAPI only, CQP | Keeps settings small; this stack has usable `av1_vaapi` CQP |
 | Resolution | Always game framebuffer, even-dimension rounded | Faithful capture; manual resize caused crop/UI complexity |
 | Audio | Pass-through FMOD master DSP, dedicated PCM socket, sample-index clock | Audio cannot be dropped/padded/resampled; video may duplicate |
