@@ -36,3 +36,4 @@ regression harness.
 - **Force TPS cost:** real-time-correct, but the PBO copy/`glReadPixels` fallback and extra simulation can still hurt performance.
 - **Old Wine helper-start crash:** one pre-probe session ended after `Launching helper` with no diagnostic lines; not reproduced since probe removal. Investigate only if it recurs.
 - **A/V drift from missing render frames:** understood and intentionally deferred; do not implement duplicate-frame audio-clock compensation unless requested.
+- **Speedhack clock mismatch:** video is emitted on simulation time while PCM is captured in real time. At Speedhack ≠ 1 the audio track is shorter than the video (about half at 2x), and the `Delay + music end` tail grows in simulation time. Known and deferred; time-stretch or re-clock the PCM to the effective game speed if this becomes a requirement.

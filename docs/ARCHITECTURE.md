@@ -142,6 +142,8 @@ still unsupported.
 
 When `force-tps` is enabled, `CCScheduler::update` consumes real elapsed time in fixed `1/240` s substeps. Simply replacing `dt` with `1/240` would advance game time four times too slowly at 60 fps while FMOD audio stayed in real time; substepping raises simulation precision without slowing the preview or making the PCM ring overflow. `m_gameState.m_timeWarp` plus an accumulator gate then emits frames at the configured output FPS. High TPS and the PBO copy still cost CPU; TCP backpressure no longer blocks the game thread because the frame queue absorbs bursts and falls back to duplicate frames when full. With PBO the synchronous readback stall is replaced by a ~0.7 ms `glGetBufferSubData` copy on the next tick.
 
+Frame emission uses simulation time, not wall time: `m_totalTime` accumulates the `dt` the layer receives (so speedhack scaling is already included) and the accumulator emits one frame per `1/fps * m_timeWarp`. PCM, in contrast, is captured from FMOD in real time. With the effective game speed at 1 — normal play, or force-TPS on its own, which substeps real time rather than scaling it — the two clocks agree. When a speedhack multiplies `dt`, the video still tracks simulation time while the audio stays real-time, so their durations diverge by the speed factor, and the `Delay + music end` wait also grows in simulation time. This is a known limitation of the current clock model, not a hook-ordering issue.
+
 ## Threading
 
 * **Game/main thread:** hooks, FBO render, PBO issue/poll/copy, synchronous `glReadPixels` fallback, reserving/publishing ring slots, settings snapshot, and capture teardown. Never touches a socket and never waits for helper startup or the workers (the stop-time PBO flush is bounded to 100 ms).

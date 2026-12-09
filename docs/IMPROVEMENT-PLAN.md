@@ -356,11 +356,19 @@ Implemented in `mod/src/main.cpp`; the ordering is described in
   `Failed to set ... hook priority`, so a future hook-name mismatch cannot pass
   silently at the default `Normal` priority.
 - Verified with the full in-game matrix (29 cases, including `force-tps-on` and
-  `force-tps-off`): all pass, and the force-TPS cross-check reports the same
-  frame count (444) and duration (7.400 s) with force-TPS on and off, matching
-  the pre-change runs. The speedhack/TPS-bypass interaction with a live
-  EclipseMenu install remains a manual check because EclipseMenu forces its
-  speedhack off at startup; the procedure is in `docs/TESTING.md`.
+  `force-tps-off`): all pass. The hook-ordering change alone kept the same frame
+  count and duration (444 / 7.400 s) with force-TPS on and off. The separate
+  queue-drain fix (`5822a82`) now delivers the previously stranded final PBO
+  frame, so the current cross-check is 444 on / 445 off (7.400 s / 7.419 s); the
+  extra frame is the recovered frame, not a timing change.
+- A live EclipseMenu 1.10.2 pass (Speedhack 2x, TPS Bypass 240, all eight
+  force-TPS/speedhack/TPS-bypass combinations) was completed manually. Every run
+  finalized cleanly with no hook-priority failures and no dropped frames, and
+  the video tracked simulation time, confirming capture sees the post-speedhack
+  `dt`. Audio stays real-time, so at Speedhack ≠ 1 the audio track is shorter
+  than the video (about half at 2x) and the `Delay + music end` tail grows in
+  simulation time. That is the documented clock-model limitation, not an
+  ordering defect; see `docs/ARCHITECTURE.md` and `docs/TESTING.md`.
 
 ---
 

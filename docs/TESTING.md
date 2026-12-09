@@ -279,11 +279,16 @@ the resulting video for orientation and shader/visual regressions.
   frame count and duration against the previous release before accepting a
   hook-priority change.
 * With EclipseMenu installed, enable Speedhack (for example 2x) and TPS Bypass,
-  then record and stop normally. The preview may run faster, but the recording
-  must track simulation time, finish cleanly, and leave no stuck accumulator.
-  Do not run EclipseMenu's internal recorder at the same time: both recorders
-  rewrite scheduler `dt`, and ordering can only make that deterministic, not
-  compatible.
+  then record and stop normally. The video must track simulation time (its
+  gameplay segment should match a no-speedhack run), finish cleanly, and leave
+  no stuck accumulator. Audio is captured in real time, so at Speedhack ≠ 1 the
+  audio track will be shorter than the video (about half at 2x) and the
+  `Delay + music end` tail is longer in simulation time; treat that as the known
+  clock-model limitation, not a hook-ordering failure. FPS Bypass at the monitor
+  refresh rate (for example 180) is a constant and does not change
+  simulation-time capture. Do not run EclipseMenu's internal recorder at the
+  same time: both recorders rewrite scheduler `dt`, and ordering can only make
+  that deterministic, not compatible.
 * Check the documented order in `docs/ARCHITECTURE.md`: scheduler first,
   `GJBaseGameLayer::update` last, `ShaderLayer::visit` last, and PlayLayer/
   PlayerObject lifecycle hooks first. The EclipseMenu before/after anchors are
