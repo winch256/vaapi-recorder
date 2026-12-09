@@ -25,6 +25,21 @@ double elapsedMs(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
+/// Sets a boolean for exactly the lifetime of a capture call. The visit hooks
+/// read this to distinguish the offscreen FBO render from the normal on-screen
+/// render; a scope guard guarantees it is cleared even on an early return.
+class ScopedCaptureFlag {
+public:
+    explicit ScopedCaptureFlag(bool& flag) : m_flag(flag) { m_flag = true; }
+    ~ScopedCaptureFlag() { m_flag = false; }
+
+    ScopedCaptureFlag(ScopedCaptureFlag const&) = delete;
+    ScopedCaptureFlag& operator=(ScopedCaptureFlag const&) = delete;
+
+private:
+    bool& m_flag;
+};
+
 /// Converts every sandbox path and verifies the files the helper needs. This
 /// runs synchronously on the game thread right before a start, so missing
 /// helpers or an unusable output folder become a normal notification instead of
@@ -678,6 +693,44 @@ bool Recorder::hidePreview() const {
     return session ? session->settings.hidePreview : false;
 }
 
+bool Recorder::isCapturing() const {
+    return m_capturing;
+}
+
+bool Recorder::hasPendingRecording() const {
+    return m_pendingRecord;
+}
+
+void Recorder::requestPendingRecording() {
+    m_pendingRecord = true;
+}
+
+void Recorder::clearPendingRecording() {
+    m_pendingRecord = false;
+}
+
+void Recorder::markPlayerDied() {
+    if (isRecording()) m_diedWhileRecording = true;
+}
+
+bool Recorder::consumeRespawnDiscard() {
+    const bool discard = m_diedWhileRecording && isRecording();
+    m_diedWhileRecording = false;
+    return discard;
+}
+
+void Recorder::clearPlayerDied() {
+    m_diedWhileRecording = false;
+}
+
+double Recorder::forceTpsAccumulator() const {
+    return m_forceTpsAccumulator;
+}
+
+void Recorder::setForceTpsAccumulator(double value) {
+    m_forceTpsAccumulator = value;
+}
+
 Recorder& Recorder::get() {
     static Recorder instance;
     return instance;
@@ -1207,6 +1260,7 @@ void Recorder::captureFrame(cocos2d::CCNode* node) {
     auto session = m_session;
     if (!session || !isRecording()) return;
 
+    ScopedCaptureFlag capturing(m_capturing);
     const bool timing = session->timingEnabled;
     const auto frameBegin = timing ? Clock::now() : Clock::time_point{};
 

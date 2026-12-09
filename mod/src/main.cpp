@@ -113,29 +113,19 @@ uint32_t evenDimension(float value) {
     return static_cast<uint32_t>(rounded);
 }
 
-bool g_levelDone = false;
-bool g_popupShown = false;
-bool g_capturing = false;
-bool g_pendingRecord = false;
-bool g_diedWhileRecording = false;
-bool g_waitingForMusic = false;
-bool g_musicQueryWarned = false;
 constexpr int kRecordMenuTag = 0x52454331; // "RECP"
-float g_totalTime = 0.f;
-float g_afterEndTimer = 0.f;
-float g_extraTime = 0.f;
-float g_lastFrameTime = 0.f;
-// Remaining real time to burn when force-tps is active. A double avoids
-// drift across thousands of 1/240 s substeps.
-double g_tpsAccumulator = 0.0;
 constexpr float kForcedTick = 1.f / 240.f;
 constexpr int kMaxForcedTicksPerFrame = 32;
 
-bool isBackgroundMusicPlaying() {
+/// Defined with the GJBaseGameLayer hook below; timing that survives a respawn
+/// but must not leak into the next level lives in per-layer Fields.
+void resetLayerCaptureTiming(GJBaseGameLayer* layer);
+
+bool isBackgroundMusicPlaying(bool& warned) {
     auto* engine = FMODAudioEngine::sharedEngine();
     if (!engine || !engine->m_backgroundMusicChannel) {
-        if (!g_musicQueryWarned) {
-            g_musicQueryWarned = true;
+        if (!warned) {
+            warned = true;
             log::warn("Music-end stop: background music channel unavailable; using the fixed delay");
         }
         return false;
@@ -144,26 +134,14 @@ bool isBackgroundMusicPlaying() {
     bool playing = false;
     auto result = engine->m_backgroundMusicChannel->isPlaying(&playing);
     if (result != FMOD_OK) {
-        if (!g_musicQueryWarned) {
-            g_musicQueryWarned = true;
+        if (!warned) {
+            warned = true;
             log::warn("Music-end stop: isPlaying failed ({}); using the fixed delay",
                       static_cast<int>(result));
         }
         return false;
     }
     return playing;
-}
-
-void resetCaptureTiming() {
-    g_levelDone = false;
-    g_popupShown = false;
-    g_totalTime = 0.f;
-    g_afterEndTimer = 0.f;
-    g_extraTime = 0.f;
-    g_lastFrameTime = 0.f;
-    g_tpsAccumulator = 0.0;
-    g_waitingForMusic = false;
-    g_musicQueryWarned = false;
 }
 
 void startRecording() {
@@ -219,11 +197,12 @@ void stopRecording(bool discard = false) {
 }
 
 void consumePendingRecord() {
-    if (!g_pendingRecord) return;
+    auto& recorder = Recorder::get();
+    if (!recorder.hasPendingRecording()) return;
     auto* playLayer = PlayLayer::get();
     if (!playLayer || !playLayer->m_level) return;
 
-    g_pendingRecord = false;
+    recorder.clearPendingRecording();
 #ifdef VAAPI_PLAYTEST
     if (vaapi_recorder::playtest::ownsRecordButtonStart()) {
         geode::log::debug("Playtest REC activation will use the harness settings snapshot");
@@ -418,8 +397,8 @@ bool startRecordingWithSettings(RecorderSettings const& settings, std::string& e
         return false;
     }
 
-    resetCaptureTiming();
-    g_diedWhileRecording = false;
+    resetLayerCaptureTiming(playLayer);
+    recorder.clearPlayerDied();
     return recorder.start(settings, error);
 }
 
@@ -430,8 +409,8 @@ bool startRecordingWithOverrides(SessionOverrides const& overrides, std::string&
 }
 
 void resetCaptureState() {
-    resetCaptureTiming();
-    g_diedWhileRecording = false;
+    resetLayerCaptureTiming(PlayLayer::get());
+    Recorder::get().clearPlayerDied();
 }
 
 void stopRecordingForPlaytest(bool discard) {
@@ -515,13 +494,13 @@ class $modify(RecordLevelInfoLayer, LevelInfoLayer) {
     }
 
     void onRecordPlay(cocos2d::CCObject* sender) {
-        g_pendingRecord = true;
+        Recorder::get().requestPendingRecording();
         geode::log::debug("Record button pressed; deferring start until PlayLayer is ready");
         LevelInfoLayer::onPlay(sender);
     }
 
     void keyBackClicked() {
-        g_pendingRecord = false;
+        Recorder::get().clearPendingRecording();
         LevelInfoLayer::keyBackClicked();
     }
 };
@@ -576,15 +555,16 @@ $on_game(Loaded) {
             }
 
             playLayer->resetLevelFromStart();
-            resetCaptureTiming();
+            resetLayerCaptureTiming(playLayer);
             startRecording();
         });
 }
 
 class $modify(SchedulerHook, cocos2d::CCScheduler) {
     void update(float dt) {
-        if (!Recorder::get().isRecording() || !Recorder::get().forceTps()) {
-            g_tpsAccumulator = 0.0;
+        auto& recorder = Recorder::get();
+        if (!recorder.isRecording() || !recorder.forceTps()) {
+            recorder.setForceTpsAccumulator(0.0);
             cocos2d::CCScheduler::update(dt);
             return;
         }
@@ -594,23 +574,42 @@ class $modify(SchedulerHook, cocos2d::CCScheduler) {
         // recorded video) to a quarter speed while FMOD audio stayed in real
         // time. Instead, consume the real elapsed time in fixed 240 Hz
         // substeps, which raises simulation precision without slowing play.
-        if (dt > 0.f) g_tpsAccumulator += static_cast<double>(dt);
+        //
+        // CCScheduler is a CCObject, not a CCNode, so Geode Fields cannot be
+        // attached to it. The recorder owns the singleton scheduler's
+        // accumulator alongside the rest of the per-session state.
+        double accumulator = recorder.forceTpsAccumulator();
+        if (dt > 0.f) accumulator += static_cast<double>(dt);
 
         int ticks = 0;
-        while (g_tpsAccumulator >= kForcedTick && ticks < kMaxForcedTicksPerFrame) {
+        while (accumulator >= kForcedTick && ticks < kMaxForcedTicksPerFrame) {
             cocos2d::CCScheduler::update(kForcedTick);
-            g_tpsAccumulator -= kForcedTick;
+            accumulator -= kForcedTick;
             ++ticks;
         }
         if (ticks == kMaxForcedTicksPerFrame) {
             // Never accumulate an unbounded debt after a long stall; dropping
             // the excess keeps the preview responsive.
-            g_tpsAccumulator = std::fmod(g_tpsAccumulator, static_cast<double>(kForcedTick));
+            accumulator = std::fmod(accumulator, static_cast<double>(kForcedTick));
         }
+        recorder.setForceTpsAccumulator(accumulator);
     }
 };
 
 class $modify(GameLayerHook, GJBaseGameLayer) {
+    struct Fields {
+        // Initialized per GJBaseGameLayer instance, so a second level starts
+        // clean even if the previous PlayLayer is still alive.
+        bool m_levelDone = false;
+        bool m_popupShown = false;
+        bool m_waitingForMusic = false;
+        bool m_musicQueryWarned = false;
+        float m_totalTime = 0.f;
+        float m_afterEndTimer = 0.f;
+        float m_extraTime = 0.f;
+        float m_lastFrameTime = 0.f;
+    };
+
     void update(float dt) {
         // Fallback in case the scene-transition hook runs before PlayLayer::get()
         // is populated. Guarded by the pending flag, so it starts only once.
@@ -623,44 +622,43 @@ class $modify(GameLayerHook, GJBaseGameLayer) {
             return;
         }
 
+        auto* fields = m_fields.self();
         float endscreen = static_cast<float>(Recorder::get().endscreenSeconds());
         bool autoStopOnMusic = Recorder::get().autoStopOnMusic();
-        if (g_levelDone) {
-            if (g_afterEndTimer > endscreen && !g_popupShown) {
-                if (!autoStopOnMusic || !isBackgroundMusicPlaying()) {
-                    g_popupShown = true;
+        if (fields->m_levelDone) {
+            if (fields->m_afterEndTimer > endscreen && !fields->m_popupShown) {
+                if (!autoStopOnMusic || !isBackgroundMusicPlaying(fields->m_musicQueryWarned)) {
+                    fields->m_popupShown = true;
                     if (autoStopOnMusic) {
                         log::info("Auto-stop at {:.2f}s after level end: background music stopped",
-                                  g_afterEndTimer);
+                                  fields->m_afterEndTimer);
                     } else {
                         log::info("Auto-stop at {:.2f}s after level end: fixed delay",
-                                  g_afterEndTimer);
+                                  fields->m_afterEndTimer);
                     }
                     stopRecording();
                     GJBaseGameLayer::update(dt);
                     return;
                 }
-                if (!g_waitingForMusic) {
-                    g_waitingForMusic = true;
+                if (!fields->m_waitingForMusic) {
+                    fields->m_waitingForMusic = true;
                     log::info("Auto-stop waiting for background music to stop at {:.2f}s",
-                              g_afterEndTimer);
+                              fields->m_afterEndTimer);
                 }
             }
-            g_afterEndTimer += dt;
+            fields->m_afterEndTimer += dt;
         }
 
         float fps = static_cast<float>(std::max<uint32_t>(1, Recorder::get().fps()));
         float timewarp = std::max(0.0001f, m_gameState.m_timeWarp);
-        g_totalTime += dt;
+        fields->m_totalTime += dt;
 
         float frameDt = 1.f / fps * timewarp;
-        float time = g_totalTime + g_extraTime - g_lastFrameTime;
+        float time = fields->m_totalTime + fields->m_extraTime - fields->m_lastFrameTime;
         if (time >= frameDt) {
-            g_extraTime = time - frameDt;
-            g_lastFrameTime = g_totalTime;
-            g_capturing = true;
+            fields->m_extraTime = time - frameDt;
+            fields->m_lastFrameTime = fields->m_totalTime;
             Recorder::get().captureFrame(PlayLayer::get());
-            g_capturing = false;
 #ifdef VAAPI_PLAYTEST
             vaapi_recorder::playtest::onCapturedFrame();
 #endif
@@ -671,11 +669,42 @@ class $modify(GameLayerHook, GJBaseGameLayer) {
 
     void visit() {
         // EclipseMenu suppresses the on-screen preview while capturing, but
-        // its toggle is optional. Mirror that with our own setting.
-        if (Recorder::get().isRecording() && Recorder::get().hidePreview() && !g_capturing) return;
+        // its toggle is optional. Mirror that with our own setting. The capture
+        // render must still draw so the FBO is not left blank.
+        if (Recorder::get().isRecording() && Recorder::get().hidePreview() &&
+            !Recorder::get().isCapturing()) {
+            return;
+        }
         GJBaseGameLayer::visit();
     }
 };
+
+namespace {
+
+/// Access the GJBaseGameLayer fields from PlayLayer hooks. PlayLayer derives
+/// from GJBaseGameLayer, so the same per-instance Fields storage is reachable
+/// through Geode's documented modify cast.
+GameLayerHook::Fields* layerFields(GJBaseGameLayer* layer) {
+    if (!layer) return nullptr;
+    return geode::cast::modify_cast<GameLayerHook*>(layer)->m_fields.self();
+}
+
+void resetLayerCaptureTiming(GJBaseGameLayer* layer) {
+    if (auto* fields = layerFields(layer)) {
+        fields->m_levelDone = false;
+        fields->m_popupShown = false;
+        fields->m_waitingForMusic = false;
+        fields->m_musicQueryWarned = false;
+        fields->m_totalTime = 0.f;
+        fields->m_afterEndTimer = 0.f;
+        fields->m_extraTime = 0.f;
+        fields->m_lastFrameTime = 0.f;
+    }
+    // The scheduler accumulator is session state, not per-layer state.
+    Recorder::get().setForceTpsAccumulator(0.0);
+}
+
+} // namespace
 
 class $modify(PlayLayerHook, PlayLayer) {
     void onEnterTransitionDidFinish() {
@@ -687,8 +716,9 @@ class $modify(PlayLayerHook, PlayLayer) {
     }
 
     void onQuit() {
-        g_pendingRecord = false;
-        g_diedWhileRecording = false;
+        auto& recorder = Recorder::get();
+        recorder.clearPendingRecording();
+        recorder.clearPlayerDied();
         // Leaving the level throws away the attempt: no MP4, no status file.
         ::stopRecording(true);
 #ifdef VAAPI_PLAYTEST
@@ -698,26 +728,26 @@ class $modify(PlayLayerHook, PlayLayer) {
     }
 
     void levelComplete() {
-        g_diedWhileRecording = false;
+        Recorder::get().clearPlayerDied();
         PlayLayer::levelComplete();
-        g_levelDone = true;
+        if (auto* fields = layerFields(this)) fields->m_levelDone = true;
 #ifdef VAAPI_PLAYTEST
         vaapi_recorder::playtest::onLevelComplete();
 #endif
     }
 
     void loadFromCheckpoint(CheckpointObject* object) {
-        if (Recorder::get().isRecording()) g_diedWhileRecording = true;
+        Recorder::get().markPlayerDied();
         PlayLayer::loadFromCheckpoint(object);
     }
 
     void resetLevel() {
-        bool shouldDiscard = g_diedWhileRecording && Recorder::get().isRecording();
-        g_diedWhileRecording = false;
+        auto& recorder = Recorder::get();
+        bool shouldDiscard = recorder.consumeRespawnDiscard();
 
         PlayLayer::resetLevel();
-        resetCaptureTiming();
-        if (shouldDiscard) Recorder::get().discardFrames();
+        resetLayerCaptureTiming(this);
+        if (shouldDiscard) recorder.discardFrames();
 #ifdef VAAPI_PLAYTEST
         vaapi_recorder::playtest::onRespawn(shouldDiscard);
 #endif
@@ -726,8 +756,9 @@ class $modify(PlayLayerHook, PlayLayer) {
 
 class $modify(PlayerDeathHook, PlayerObject) {
     void playerDestroyed(bool noEffects) {
-        if (Recorder::get().isRecording()) {
-            g_diedWhileRecording = true;
+        auto& recorder = Recorder::get();
+        if (recorder.isRecording()) {
+            recorder.markPlayerDied();
 #ifdef VAAPI_PLAYTEST
             vaapi_recorder::playtest::onPlayerDeath();
 #endif
@@ -741,10 +772,10 @@ class $modify(ShaderLayerHook, ShaderLayer) {
         // Capture renders the scene with an inverted-Y projection so the
         // bottom-up glReadPixels rows come out upright. Shader layers draw
         // their own fullscreen quad and ignore that projection, so they must
-        // be flipped for the FBO render only. g_capturing is set strictly
-        // around Recorder::captureFrame(), so the normal on-screen visit is
+        // be flipped for the FBO render only. Recorder::isCapturing() is set by
+        // a scope guard inside captureFrame(), so the normal on-screen visit is
         // left alone and the player can see the game normally while recording.
-        if (g_capturing) {
+        if (Recorder::get().isCapturing()) {
             setScaleY(-1);
             ShaderLayer::visit();
             setScaleY(1);

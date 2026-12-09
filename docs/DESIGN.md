@@ -4,7 +4,7 @@ Concise design notes: goals, key decisions, status, and risks. For the wire prot
 
 ## Status
 
-**v0.9.1 / protocol v9.** Helper commit semantics/watchdog, async session start, PBO async readback, and Phase 1 portable paths/packaging are complete. Audio-first capture, RAM buffering, discard/abort controls, AV1 VAAPI encoding, and auto-stop modes are in place. A deterministic in-game playtest harness covers the main matrix; manual visual/audio feel checks still matter.
+**v0.9.1 / protocol v9.** Helper commit semantics/watchdog, async session start, PBO async readback, Phase 1 portable paths/packaging, and Phase 2 capture-state ownership are complete. Audio-first capture, RAM buffering, discard/abort controls, AV1 VAAPI encoding, and auto-stop modes are in place. A deterministic in-game playtest harness covers the main matrix; manual visual/audio feel checks still matter.
 
 ## Goal
 
@@ -21,6 +21,7 @@ Record Geometry Dash 2.2091 inside a Bottles/Wine prefix with a standalone Geode
 | Audio | Pass-through FMOD master DSP, dedicated PCM socket, sample-index clock | Audio cannot be dropped/padded/resampled; video may duplicate |
 | Files | Buffer in `/dev/shm`, never overwrite, no artifacts on abort | Avoid partial outputs and storage churn |
 | Auto-stop | Default `Delay + music end`; fallback `Fixed delay` | Captures post-complete tail while keeping a manual escape hatch |
+| State ownership | Per-level timing in `GJBaseGameLayer` Fields; pending/death/capture flags and force-TPS accumulator in `Recorder` | State resets with the level/session instead of leaking through file-scope globals |
 
 ## Protocol
 

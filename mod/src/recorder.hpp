@@ -143,8 +143,39 @@ public:
     bool isRecording() const { return state() == RecorderState::Recording; }
     bool isBusy() const { return state() != RecorderState::Idle; }
     RecorderState state() const;
+
+    /// True only while `captureFrame` is inside its FBO render. Used by the
+    /// visit hooks to let shader layers flip for the capture render without
+    /// affecting the on-screen preview. Main thread only.
+    bool isCapturing() const;
+
+    /// Deferred start requested from the level info screen. The flag is cleared
+    /// by the first hook that can resolve PlayLayer::get() (or by the level
+    /// info back button). Main thread only.
+    bool hasPendingRecording() const;
+    void requestPendingRecording();
+    void clearPendingRecording();
+
+    /// Death/respawn discard state shared by the player, PlayLayer, and
+    /// GJBaseGameLayer hooks. Marking is a no-op unless a session is actually
+    /// recording. Main thread only.
+    void markPlayerDied();
+    /// Returns true when a death should discard the current attempt and clears
+    /// the flag in all cases.
+    bool consumeRespawnDiscard();
+    void clearPlayerDied();
+
+    /// Remaining real time to burn when force-tps is active. `CCScheduler` is a
+    /// CCObject rather than a CCNode, so Geode `Fields` cannot be attached to
+    /// it; the singleton scheduler's accumulator lives with the session state.
+    /// Main thread only.
+    double forceTpsAccumulator() const;
+    void setForceTpsAccumulator(double value);
+
     /// Discards frames already queued but keeps recording for the next attempt.
     void discardFrames();
+    /// Captures one frame into the session and sets `isCapturing()` for the
+    /// duration of the FBO render, including all early-return paths.
     void captureFrame(cocos2d::CCNode* node);
     void setErrorCallback(std::function<void(std::string)> callback);
     void setCompletionCallback(CompletionCallback callback);
@@ -181,6 +212,11 @@ private:
     std::shared_ptr<Session> m_pendingSession;
     bool m_shutdown = false;
     std::atomic<RecorderState> m_state{RecorderState::Idle};
+    // Main-thread hook state. None of these are touched by the workers.
+    bool m_capturing = false;
+    bool m_pendingRecord = false;
+    bool m_diedWhileRecording = false;
+    double m_forceTpsAccumulator = 0.0;
     std::function<void(std::string)> m_errorCallback;
     CompletionCallback m_completionCallback;
     std::function<void()> m_startedCallback;

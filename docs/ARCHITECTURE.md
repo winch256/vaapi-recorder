@@ -60,6 +60,21 @@ workers, and output path are released. The timer and visual settings used by the
 per-frame hooks live in the session snapshot, so changes apply to the next
 session only.
 
+### Hook state ownership
+
+State that is tied to a level lives in `GJBaseGameLayer` **Fields**: the
+level-done flag, post-end timer, music-wait warning, and frame timestamps. A
+new `PlayLayer` therefore starts with zeroed timing, while `resetLevel()` resets
+the same fields explicitly for a respawn. The `PlayLayer` hooks use
+`geode::cast::modify_cast` to reach the base layer's fields.
+
+Cross-hook session state lives in `Recorder`: the deferred REC start, the
+death/respawn discard flag, and the `isCapturing()` flag that the shader-layer
+hook reads. `captureFrame()` sets the capture flag with a scope guard, so an
+early return cannot leave it set. The force-TPS accumulator is also in
+`Recorder` because `CCScheduler` is a `CCObject` rather than a `CCNode`, so
+Geode cannot attach `Fields` to it.
+
 ## Capture path (adapted from EclipseMenu)
 
 1. `start()` allocates a bounded ring of `Frame Queue Depth` RGBA buffers (default 3), an FBO with an RGBA8 texture, and (when `use-pbo` is on) a 3-buffer pixel-pack-buffer ring. It returns as soon as that main-thread preparation is done; the helper launch and socket handshake run on the lifecycle worker. Frames are not captured until the session reaches `Recording`.

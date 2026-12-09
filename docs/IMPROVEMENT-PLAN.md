@@ -1,6 +1,6 @@
 # Docs-Driven Improvement Plan
 
-Status: Phase 1 complete; Phases 2–6 proposed.
+Status: Phases 1–2 complete; Phases 3–6 proposed.
 
 This plan lists changes to the VAAPI Recorder mod that are directly motivated by
 the Geode documentation in `gd-mod-workspace/docs`. It is intentionally ordered
@@ -163,6 +163,7 @@ Verified in the dedicated playtest bottle:
 
 **Priority:** high
 **Risk:** low-medium
+**Status:** complete
 **Primary docs:** `tutorials/fields.md`
 
 ### Problem
@@ -229,11 +230,41 @@ shared across instances and do not reset automatically.
 
 ### Verification
 
-- Complete a level, return to the level info screen, play another level.
-- Die and respawn during a recording.
-- Cancel during `Starting`.
-- Start/stop via the REC button and via the keybind.
-- Run the existing playtest matrix.
+Verified with the release and playtest builds, plus the full in-game playtest
+matrix in the dedicated `Geometry Dash Auto Testing` bottle:
+
+- [x] Complete a level, return to the level info screen, play another level.
+- [x] Die and respawn during a recording (`death-discard`, `multi-discard`).
+- [x] Cancel during `Starting` (`abort-mid-recording`, `async-start`).
+- [x] Start/stop via the REC button and via the keybind
+  (`flat-record-button`, `start-stop-soak`).
+- [x] Run the existing playtest matrix: 29/29 cases passed, including the
+  force-TPS cross-checks and shader golden frame.
+
+### Outcome
+
+Implemented in `mod/src/main.cpp` and `mod/src/recorder.*`:
+
+- Per-level timing and auto-stop state now lives in `GameLayerHook::Fields`
+  (`GJBaseGameLayer`): level-done, popup, music-wait warning, framed time and
+  the post-end timer. A second level gets fresh fields; `resetLevel()` still
+  resets the same values for a respawn in the same instance through
+  `resetLayerCaptureTiming()`.
+- `PlayLayer` hooks reach those fields through Geode's documented
+  `modify_cast` because `PlayLayer` derives from `GJBaseGameLayer`.
+- `m_capturing`, `m_pendingRecord`, and `m_diedWhileRecording` moved into
+  `Recorder` with explicit main-thread methods. `captureFrame()` sets the
+  capture flag through a scope guard, so every early return clears it.
+- The force-TPS accumulator also moved into `Recorder`. Geode `Fields` require
+  a `CCNode`, and `cocos2d::CCScheduler` derives from `CCObject`, so a
+  scheduler field is not possible; the recorder owns the singleton scheduler's
+  accumulator instead. The gating and substep behaviour are unchanged.
+- `resetCaptureTiming()` and all file-scope capture globals are gone.
+  `resetCaptureState()` now resets the current play layer plus the recorder's
+  death flag.
+
+The existing `death-discard`, `multi-discard`, `manual-restart`,
+`start-stop-soak`, and REC-button playtest cases cover the acceptance criteria.
 
 ---
 
@@ -461,7 +492,7 @@ possible, because it is the highest-risk change in the plan.
 | Phase | Effort | Risk | Suggested order | Status |
 |---|---|---|---|---|
 | 1. Portable paths/packaging | Medium | Medium | First | Complete |
-| 2. State ownership | Medium | Low-medium | Second | Proposed |
+| 2. State ownership | Medium | Low-medium | Second | Complete |
 | 3. Hook compatibility | Medium | Medium | Third | Proposed |
 | 4. UI/API/events | Medium | Low | Fourth | Proposed |
 | 5. Async IPC | Large | High | Only after 1–4 are stable | Proposed |
@@ -494,6 +525,11 @@ them hard to diagnose together.
    `asp::fs::Path` values and `asp::fs::PathView` views. Use
    `getSettingValue<asp::fs::Path>` for `file`/`folder` settings, then convert
    explicitly when filling the recorder's string fields.
+6. **Fields scope:** Geode `Fields` require a `CCNode`. `GJBaseGameLayer` and
+   `PlayLayer` qualify, but `CCScheduler` derives from `CCObject`, so the
+   force-TPS accumulator lives in `Recorder` instead of a scheduler field.
+   `PlayLayer` hooks share the `GJBaseGameLayer` fields through
+   `geode::cast::modify_cast`.
 
 ## Related documentation
 

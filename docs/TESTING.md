@@ -1,6 +1,6 @@
 # Testing Checklist
 
-Run these after each build, and again after changing protocol, capture, or encoder settings. Current coverage includes the protocol v9/session-hardening work, the frame queue, `/dev/shm` buffering, PBO readback, audio-first FMOD/FLAC capture, portable path conversion, and bundled-helper packaging.
+Run these after each build, and again after changing protocol, capture, or encoder settings. Current coverage includes the protocol v9/session-hardening work, the frame queue, `/dev/shm` buffering, PBO readback, audio-first FMOD/FLAC capture, portable path conversion, bundled-helper packaging, and per-level/recorder state ownership.
 
 For the automated version of the in-game checks using an embedded auto level, see `docs/PLAYTEST.md` and `scripts/playtest/run.sh`.
 
@@ -229,6 +229,19 @@ the resulting video for orientation and shader/visual regressions.
 * Set **Frame Queue Depth** to 1 with PBO on and record at 1080p/60. Gameplay must stay responsive, video `dropped` must stay 0 for the live attempt, and audio `dropped` must stay 0 even if video `duplicated` rises.
 * Press stop while the log is still in `Recording`; confirm the last captured frame is not lost (`sent` covers `captured`) and the flush does not hang the game (the bounded wait is 100 ms).
 * Automated coverage: `./scripts/playtest/run.sh --case pbo-readback`, `--case pbo-disabled`, and `--case pbo-queue1-audio`.
+
+### State ownership checks
+
+* Complete a level, return to the level info screen, and record a different
+  level. The new take must start with a fresh post-end timer and no auto-stop
+  state carried over from the first level.
+* Die and respawn while recording: the same attempt is discarded as before, and
+  the post-respawn take uses fresh frame timestamps.
+* Start a take with **Hide Preview** on and a shader level. The preview must
+  stay hidden normally, the FBO capture must still render, and the saved video
+  must be upright (the capture flag is cleared on every `captureFrame` exit).
+* Automated coverage: `death-discard`, `multi-discard`, `manual-restart`,
+  `start-stop-soak`, and the REC-button cases.
 
 ### Recording behavior
 
