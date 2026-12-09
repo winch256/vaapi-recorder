@@ -303,8 +303,6 @@ so this hook is active for every recording.
 3. Review the scheduler hook:
    - Determine whether force-TPS can be implemented without hooking
      `CCScheduler::update`. If it cannot, document why.
-   - Consider making `force-tps` opt-in (default `false`) so normal recordings
-     do not install an invasive scheduler path.
    - If the hook stays, keep it tightly gated to `isRecording() && forceTps()`
      and ensure the accumulator always resets outside that state.
 
