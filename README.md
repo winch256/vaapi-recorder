@@ -52,7 +52,6 @@ On a fresh install, recording works without editing any path settings. The `.geo
 | `docs/PROTOCOL.md` | Wire protocol layout, session flow, validation, and versioning |
 | `docs/TESTING.md` | Verification checklist |
 | `docs/PLAYTEST.md` | Deterministic in-game playtest automation using an embedded auto level |
-| `docs/BASELINE.md` | Baseline measurements, verification results, and named tests |
 | `docs/IMPROVEMENT-PLAN.md` | Prioritized plan for docs-driven code, packaging, and compatibility improvements |
 | `container/` | Podman scripts and local build image |
 | `mod/` | Geode mod project (Win64, GD 2.2091, Geode 6.0.0) |
