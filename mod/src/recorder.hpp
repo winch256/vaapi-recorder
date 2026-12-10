@@ -1,19 +1,20 @@
 #pragma once
 
 #include <Geode/Geode.hpp>
+#include <Geode/loader/Event.hpp>
 
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "audio.hpp"
@@ -29,6 +30,16 @@ enum class RecorderState {
     Finalizing,
     Aborting,
 };
+
+struct RecordingStartedEvent : geode::Event<RecordingStartedEvent, bool()> {};
+
+struct RecordingStoppedEvent
+    : geode::Event<RecordingStoppedEvent, bool(bool ok, std::string message, std::string path)> {};
+
+struct RecordingFailedEvent : geode::Event<RecordingFailedEvent, bool(std::string message)> {};
+
+struct RecordingStateChangedEvent
+    : geode::Event<RecordingStateChangedEvent, bool(RecorderState oldState, RecorderState newState)> {};
 
 struct RecorderSettings : StreamSettings {
     std::string helperPath;
@@ -121,19 +132,14 @@ class Recorder {
 public:
     class RenderTexture;
 
-    /// ok, user-facing message, final output path (after _N renaming).
-    using CompletionCallback =
-        std::function<void(bool ok, std::string const& message, std::string const& path)>;
-
     static Recorder& get();
 
     Recorder();
     ~Recorder();
 
     /// Requests a recording. Returns immediately; the helper is spawned and the
-    /// sockets are connected on the owned lifecycle thread. `startedCallback`
-    /// fires on the main thread once capture may begin, and `errorCallback`
-    /// fires if the background start fails.
+    /// sockets are connected on the owned lifecycle thread. Lifecycle events are
+    /// posted on the main thread when the session starts, fails, or completes.
     bool start(RecorderSettings settings, std::string& error);
     /// Finalizes and publishes the video. Returns false unless Recording.
     bool stop();
@@ -177,10 +183,6 @@ public:
     /// Captures one frame into the session and sets `isCapturing()` for the
     /// duration of the FBO render, including all early-return paths.
     void captureFrame(cocos2d::CCNode* node);
-    void setErrorCallback(std::function<void(std::string)> callback);
-    void setCompletionCallback(CompletionCallback callback);
-    void setStartedCallback(std::function<void()> callback);
-
     // Immutable per-session snapshot read by the frame hooks. Return safe
     // defaults when no session exists.
     uint32_t fps() const;
@@ -217,9 +219,6 @@ private:
     bool m_pendingRecord = false;
     bool m_diedWhileRecording = false;
     double m_forceTpsAccumulator = 0.0;
-    std::function<void(std::string)> m_errorCallback;
-    CompletionCallback m_completionCallback;
-    std::function<void()> m_startedCallback;
     cocos2d::CCDirectorDelegate* m_oldProjectionDelegate = nullptr;
     cocos2d::CCDirectorDelegate* m_newProjectionDelegate = nullptr;
 };

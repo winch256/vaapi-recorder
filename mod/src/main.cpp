@@ -4,7 +4,6 @@
 #include <Geode/loader/Mod.hpp>
 #include <Geode/loader/SettingV3.hpp>
 #include <Geode/binding/ButtonSprite.hpp>
-#include <Geode/binding/CCMenuItemSpriteExtra.hpp>
 #include <Geode/binding/FMODAudioEngine.hpp>
 #include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
@@ -13,6 +12,8 @@
 #include <Geode/modify/PlayerObject.hpp>
 #include <Geode/modify/ShaderLayer.hpp>
 #include <Geode/ui/Notification.hpp>
+#include <Geode/utils/casts.hpp>
+#include <Geode/utils/cocos.hpp>
 #include <Geode/utils/general.hpp>
 
 #include <Geode/cocos/platform/CCEGLView.h>
@@ -113,7 +114,6 @@ uint32_t evenDimension(float value) {
     return static_cast<uint32_t>(rounded);
 }
 
-constexpr int kRecordMenuTag = 0x52454331; // "RECP"
 constexpr float kForcedTick = 1.f / 240.f;
 constexpr int kMaxForcedTicksPerFrame = 32;
 
@@ -422,19 +422,20 @@ void stopRecordingForPlaytest(bool discard) {
 class $modify(RecordLevelInfoLayer, LevelInfoLayer) {
     bool init(GJGameLevel* level, bool challenge) {
         if (!LevelInfoLayer::init(level, challenge)) return false;
-        if (getChildByTag(kRecordMenuTag)) return true;
+        if (getChildByID("vaapi-record-menu"_spr)) return true;
 
         auto* sprite = ButtonSprite::create("REC", 0.5f);
         if (!sprite) return true;
-        auto* item = CCMenuItemSpriteExtra::create(
-            sprite, this, menu_selector(RecordLevelInfoLayer::onRecordPlay)
-        );
+        auto* item = CCMenuItemExt::createSpriteExtra(sprite, [this](CCMenuItemSpriteExtra* sender) {
+            this->activateRecord(sender);
+        });
         if (!item) return true;
+        item->setID("vaapi-record-button"_spr);
 
         // Place the utility control below the back button with enough vertical
         // clearance for its hitbox on the compact game viewport.
         auto* menu = cocos2d::CCMenu::create();
-        menu->setTag(kRecordMenuTag);
+        menu->setID("vaapi-record-menu"_spr);
         menu->addChild(item);
         auto winSize = cocos2d::CCDirector::sharedDirector()->getWinSize();
         menu->setPosition({26.f, winSize.height - 100.f});
@@ -448,14 +449,14 @@ class $modify(RecordLevelInfoLayer, LevelInfoLayer) {
             size.width, size.height, winSize.width, winSize.height);
         auto* layerChildren = getChildren();
         for (unsigned int i = 0; layerChildren && i < layerChildren->count(); ++i) {
-            auto* otherMenu = dynamic_cast<cocos2d::CCMenu*>(
+            auto* otherMenu = geode::cast::typeinfo_cast<cocos2d::CCMenu*>(
                 layerChildren->objectAtIndex(i));
-            if (!otherMenu || otherMenu == menu || otherMenu->getTag() == kRecordMenuTag ||
-                !otherMenu->isVisible()) continue;
+            if (!otherMenu || otherMenu == menu || !otherMenu->isVisible()) continue;
+            if (otherMenu->getID() == "vaapi-record-menu"_spr) continue;
 
             auto* menuItems = otherMenu->getChildren();
             for (unsigned int j = 0; menuItems && j < menuItems->count(); ++j) {
-                auto* control = dynamic_cast<cocos2d::CCMenuItem*>(
+                auto* control = geode::cast::typeinfo_cast<cocos2d::CCMenuItem*>(
                     menuItems->objectAtIndex(j));
                 if (!control || !control->isVisible()) continue;
 
@@ -484,7 +485,9 @@ class $modify(RecordLevelInfoLayer, LevelInfoLayer) {
             }
         }
         if (vaapi_recorder::playtest::consumeAutoRecordButtonRequest()) {
-            geode::queueInMainThread([this, item] { this->onRecordPlay(item); });
+            geode::queueInMainThread([this] {
+                this->activateRecord(this->getChildByIDRecursive("vaapi-record-button"_spr));
+            });
         }
 #endif
 
@@ -493,7 +496,7 @@ class $modify(RecordLevelInfoLayer, LevelInfoLayer) {
         return true;
     }
 
-    void onRecordPlay(cocos2d::CCObject* sender) {
+    void activateRecord(cocos2d::CCObject* sender) {
         Recorder::get().requestPendingRecording();
         geode::log::debug("Record button pressed; deferring start until PlayLayer is ready");
         LevelInfoLayer::onPlay(sender);
@@ -506,14 +509,20 @@ class $modify(RecordLevelInfoLayer, LevelInfoLayer) {
 };
 
 $on_mod(Loaded) {
-    Recorder::get().setErrorCallback([](std::string const& error) {
-        notify("Recorder error: " + error, geode::NotificationIcon::Error);
+    static std::vector<geode::ListenerHandle> s_recorderListeners;
+
+    s_recorderListeners.push_back(
+        RecordingStartedEvent().listen([] {
+            notify("Recording started.", geode::NotificationIcon::Success);
 #ifdef VAAPI_PLAYTEST
-        vaapi_recorder::playtest::onRecorderError(error);
+            vaapi_recorder::playtest::onRecordingStarted();
 #endif
-    });
-    Recorder::get().setCompletionCallback(
-        [](bool ok, std::string const& message, std::string const& path) {
+            return geode::ListenerResult::Propagate;
+        })
+    );
+
+    s_recorderListeners.push_back(
+        RecordingStoppedEvent().listen([](bool ok, std::string message, std::string path) {
             if (ok) {
                 geode::log::info("Recording available at {}", path);
                 notify("Recording saved: " + baseName(path), geode::NotificationIcon::Success);
@@ -523,13 +532,20 @@ $on_mod(Loaded) {
 #ifdef VAAPI_PLAYTEST
             vaapi_recorder::playtest::onRecordingComplete(ok, message, path);
 #endif
-        });
-    Recorder::get().setStartedCallback([] {
-        notify("Recording started.", geode::NotificationIcon::Success);
+            return geode::ListenerResult::Propagate;
+        })
+    );
+
+    s_recorderListeners.push_back(
+        RecordingFailedEvent().listen([](std::string error) {
+            notify("Recorder error: " + error, geode::NotificationIcon::Error);
 #ifdef VAAPI_PLAYTEST
-        vaapi_recorder::playtest::onRecordingStarted();
+            vaapi_recorder::playtest::onRecorderError(error);
 #endif
-    });
+            return geode::ListenerResult::Propagate;
+        })
+    );
+
 #ifdef VAAPI_PLAYTEST
     vaapi_recorder::playtest::onModLoaded();
 #endif

@@ -15,6 +15,18 @@
 #include <string_view>
 #include <thread>
 
+namespace {
+
+void postStateChange(vaapi_recorder::RecorderState oldState,
+                     vaapi_recorder::RecorderState newState) {
+    if (oldState == newState) return;
+    geode::queueInMainThread([oldState, newState] {
+        vaapi_recorder::RecordingStateChangedEvent().send(oldState, newState);
+    });
+}
+
+} // namespace
+
 namespace vaapi_recorder {
 
 namespace {
@@ -736,48 +748,29 @@ Recorder& Recorder::get() {
     return instance;
 }
 
-void Recorder::setErrorCallback(std::function<void(std::string)> callback) {
-    m_errorCallback = std::move(callback);
-}
-
-void Recorder::setCompletionCallback(CompletionCallback callback) {
-    m_completionCallback = std::move(callback);
-}
-
-void Recorder::setStartedCallback(std::function<void()> callback) {
-    m_startedCallback = std::move(callback);
-}
-
 void Recorder::reportError(std::string const& error) {
     geode::log::error("Recorder error: {}", error);
-    auto callback = m_errorCallback;
-    if (callback) {
-        geode::queueInMainThread([callback, error] { callback(error); });
-    }
+    geode::queueInMainThread([error] {
+        RecordingFailedEvent().send(error);
+    });
 }
 
 void Recorder::reportCompletion(bool ok, std::string message, std::string path) {
     geode::log::info("Recording finalized: ok={} path={} message={}", ok, path, message);
-    auto callback = m_completionCallback;
-    if (callback) {
-        geode::queueInMainThread([callback, ok, message, path] {
-            callback(ok, message, path);
-        });
-    }
+    geode::queueInMainThread([ok, message = std::move(message), path = std::move(path)]() mutable {
+        RecordingStoppedEvent().send(ok, std::move(message), std::move(path));
+    });
 }
 
 void Recorder::reportStarted() {
-    auto callback = m_startedCallback;
-    if (callback) {
-        // Check the state when the callback actually runs: the user may have
-        // stopped or cancelled while the start worker was handing off, and a
-        // "Recording started" notice after that would be misleading.
-        geode::queueInMainThread([this, callback] {
-            if (m_state.load(std::memory_order_acquire) == RecorderState::Recording) {
-                callback();
-            }
-        });
-    }
+    // Only announce a session that is still recording when the event is
+    // observed. The user may have stopped or cancelled while the start worker
+    // was handing off.
+    geode::queueInMainThread([this] {
+        if (m_state.load(std::memory_order_acquire) == RecorderState::Recording) {
+            RecordingStartedEvent().send();
+        }
+    });
 }
 
 void Recorder::logFrameStats(Session const& session, uint32_t sent) const {
@@ -882,6 +875,7 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
         }
         return false;
     }
+    postStateChange(expected, RecorderState::Starting);
 
     const auto startBegin = Clock::now();
     auto session = std::make_shared<Session>();
@@ -903,6 +897,7 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
         uint32_t channels = 0;
         if (!AudioCapture::get().start(&session->audio, rate, channels, error)) {
             m_state.store(RecorderState::Idle, std::memory_order_release);
+            postStateChange(RecorderState::Starting, RecorderState::Idle);
             return false;
         }
         session->settings.audioSampleRate = rate;
@@ -1051,6 +1046,7 @@ bool Recorder::stop() {
                                          std::memory_order_acq_rel)) {
         return false;
     }
+    postStateChange(expected, RecorderState::Finalizing);
     teardownCapture(true);
     if (m_session) m_session->cleanupDone.store(true, std::memory_order_release);
     geode::log::info("Recording stopped; helper is finalizing the file.");
@@ -1078,6 +1074,7 @@ bool Recorder::cancel() {
             // The start worker moved Starting -> Recording; retry on that path.
             continue;
         }
+        postStateChange(expected, RecorderState::Aborting);
 
         teardownCapture(false);
         if (session) session->cleanupDone.store(true, std::memory_order_release);
@@ -1110,10 +1107,13 @@ void Recorder::finishSessionState(std::shared_ptr<Session> const& session) {
             if (!m_state.compare_exchange_strong(expected, RecorderState::Idle,
                                                  std::memory_order_acq_rel)) {
                 expected = RecorderState::Starting;
-                m_state.compare_exchange_strong(expected, RecorderState::Idle,
-                                                std::memory_order_acq_rel);
+                if (!m_state.compare_exchange_strong(expected, RecorderState::Idle,
+                                                     std::memory_order_acq_rel)) {
+                    return;
+                }
             }
         }
+        postStateChange(expected, RecorderState::Idle);
     });
 }
 
@@ -1194,13 +1194,16 @@ void Recorder::runSession(std::shared_ptr<Session> session) {
         finishSessionState(session);
         return;
     }
+    postStateChange(RecorderState::Starting, RecorderState::Recording);
 
     if (session->cancelRequested.load(std::memory_order_acquire)) {
         // cancel() set the flag just before the state flipped to Recording.
         // Discard instead of announcing a session the user already stopped.
         expected = RecorderState::Recording;
-        m_state.compare_exchange_strong(expected, RecorderState::Aborting,
-                                        std::memory_order_acq_rel);
+        if (m_state.compare_exchange_strong(expected, RecorderState::Aborting,
+                                            std::memory_order_acq_rel)) {
+            postStateChange(RecorderState::Recording, RecorderState::Aborting);
+        }
         std::string abortError;
         session->ipc.abort(abortError);
         session->ipc.close();

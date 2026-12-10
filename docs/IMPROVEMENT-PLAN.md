@@ -1,6 +1,6 @@
 # Docs-Driven Improvement Plan
 
-Status: Phases 1–3 complete; Phases 4–6 proposed.
+Status: Phases 1–4 complete; Phases 5–6 proposed.
 
 This plan lists changes to the VAAPI Recorder mod that are directly motivated by
 the Geode documentation in `gd-mod-workspace/docs`. It is intentionally ordered
@@ -376,6 +376,7 @@ Implemented in `mod/src/main.cpp`; the ordering is described in
 
 **Priority:** medium
 **Risk:** low
+**Status:** complete
 **Primary docs:** `tutorials/buttons.md`, `tutorials/nodetree.md`,
 `tutorials/positioning.md`, `tutorials/layouts.md`, `tutorials/events.md`,
 `mods/dependencies.md`
@@ -422,6 +423,30 @@ Implemented in `mod/src/main.cpp`; the ordering is described in
 - Open a level info screen repeatedly.
 - Start via REC, stop via keybind, start via keybind.
 - Run playtests with the button-probe assertions.
+
+### Outcome
+
+Implemented in `mod/src/main.cpp` and `mod/src/recorder.*`:
+
+- The REC button is created with `CCMenuItemExt::createSpriteExtra` and a
+  lambda (`activateRecord`) instead of `CCMenuItemSpriteExtra::create` +
+  `menu_selector`.
+- The menu/button are discoverable by string ID
+  (`"vaapi-record-menu"_spr`, `"vaapi-record-button"_spr`) and the duplicate
+  check uses `getChildByID`. Screen-relative placement is unchanged.
+- Playtest-only `LevelInfoLayer` control probing uses
+  `geode::cast::typeinfo_cast` instead of `dynamic_cast`.
+- Recorder lifecycle is published as events: `RecordingStartedEvent`,
+  `RecordingStoppedEvent(ok, message, path)`, `RecordingFailedEvent(message)`,
+  and `RecordingStateChangedEvent(oldState, newState)`. `Recorder` emits them
+  (state changes on state CAS points; start/stop/fail reports marshaled to the
+  main thread), and `main.cpp` listens for notifications/playtest hooks via
+  `ListenerHandle`s kept alive in a static list. The old callback
+  storage/setters were removed.
+- No public recorder control/query API was added.
+
+Verification: static/source checks in this environment (Geode/Windows build
+toolchain unavailable here, so the in-game/playtest matrix was not rerun).
 
 ---
 
@@ -535,7 +560,7 @@ possible, because it is the highest-risk change in the plan.
 | 1. Portable paths/packaging | Medium | Medium | First | Complete |
 | 2. State ownership | Medium | Low-medium | Second | Complete |
 | 3. Hook compatibility | Medium | Medium | Third | Complete |
-| 4. UI/API/events | Medium | Low | Fourth | Proposed |
+| 4. UI/API/events | Medium | Low | Fourth | Complete |
 | 5. Async IPC | Large | High | Only after 1–4 are stable | Proposed |
 | 6. Small improvements | Small | Low | Interleave with other phases | Proposed |
 
