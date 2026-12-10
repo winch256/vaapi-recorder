@@ -456,62 +456,398 @@ Verification (container/scripts, per `docs/PLAYTEST.md`/`docs/TESTING.md`):
 
 **Priority:** medium, but large
 **Risk:** high (threading and real-time audio)
+**Status:** proposed
 **Primary docs:** `tutorials/async.md`
 
 ### Problem
 
-The recorder owns two `std::jthread`s, uses blocking socket operations, and polls
-with `std::this_thread::sleep_for(1ms)`. The async tutorial recommends
-`arc::TcpStream` for networking, `arc::sleep` for waiting, and
-`async::TaskHolder` for object-bound task lifetimes.
+The recorder owns two `std::jthread`s (`m_lifecycle` in `Recorder` and
+`audioThread` in `Session`), uses blocking Winsock2 socket operations (connect,
+send, recv with timeouts), and busy-waits with `std::this_thread::sleep_for(1ms)`
+in three places. The async tutorial recommends `arc::TcpStream` for networking,
+`arc::sleep` for waiting, and `async::TaskHolder` for object-bound task lifetimes.
 
-### Tasks
+### High-level strategy
 
-1. Enable the required Arc features in `mod/CMakeLists.txt` before
-   `add_subdirectory($ENV{GEODE_SDK} ...)`:
+1. **Enable Arc networking** via CMake and add necessary includes.
+2. **Isolate the migration behind a compile-time switch** (`VAAPI_ASYNC_IPC=ON`)
+   so the working `std::jthread` implementation stays the default until the new
+   path is fully validated.
+3. **Migrate the lifecycle worker first** (helper spawn, connect, handshake,
+   video send loop, finalization). This worker already runs on a dedicated
+   thread, so mapping it to an Arc task is the most direct translation.
+4. **Migrate the audio socket worker** only after the lifecycle worker is stable.
+   The audio path has real-time constraints (FMOD DSP callback → lock-free ring
+   → socket), so any migration must not add latency or blocking on the FMOD
+   thread.
+5. **Remove the `std::jthread`/`std::stop_token` plumbing** once both workers
+   run as Arc tasks.
 
+---
+
+### Step 5.1: Build setup and feature flags
+
+**Files:** `mod/CMakeLists.txt`, `mod/src/recorder.hpp`, `mod/src/recorder.cpp`
+
+**Tasks:**
+1. In `mod/CMakeLists.txt`, before `add_subdirectory($ENV{GEODE_SDK} ...)`:
    ```cmake
-   set(ARC_FEATURE_NET ON CACHE BOOL "" FORCE)
+   option(VAAPI_ASYNC_IPC "Use Arc async for IPC workers" OFF)
+   if(VAAPI_ASYNC_IPC)
+       set(ARC_FEATURE_NET ON CACHE BOOL "" FORCE)
+       target_compile_definitions(${PROJECT_NAME} PRIVATE VAAPI_ASYNC_IPC)
+   endif()
    ```
+2. In `recorder.hpp`/`recorder.cpp`, wrap async-specific includes and types in
+   `#ifdef VAAPI_ASYNC_IPC`:
+   ```cpp
+   #ifdef VAAPI_ASYNC_IPC
+   #include <Geode/utils/async.hpp>
+   #include <arc/tcp.hpp>
+   #endif
+   ```
+3. Keep the existing `std::jthread` fields (`m_lifecycle`, `audioThread`) in
+   `Recorder` and `Session` but guard them with `#ifndef VAAPI_ASYNC_IPC` so both
+   implementations can coexist in the same binary during testing.
 
-2. Replace the lifecycle `std::jthread` with an `async::TaskHolder<void>` and an
-   `arc::Future<>` coroutine that:
-   - spawns the helper,
-   - connects both sockets with `arc::TcpStream`,
-   - performs the handshake,
-   - runs the video send/finalize loop.
+**Acceptance:**
+- `cmake -DVAAPI_ASYNC_IPC=ON` configures and builds without errors.
+- Default build (`VAAPI_ASYNC_IPC=OFF`) still uses `std::jthread` and all tests pass.
 
-3. Replace 1 ms polling sleeps with `arc::sleep` or socket readiness waits.
+---
 
-4. Decide the audio worker separately. The FMOD DSP producer is real-time and
-   lock-free, so keep that path as-is. The audio socket worker may move to async
-   only if notification/synchronization can avoid blocking the FMOD thread.
+### Step 5.2: Replace blocking socket API with `arc::TcpStream`
 
-5. Remove `std::stop_token` plumbing that is replaced by
-   `TaskHolder::cancel()`/`abort()`, but keep the existing cancel/abort
-   semantics.
+**Files:** `mod/src/ipc.hpp`, `mod/src/ipc.cpp`
 
-6. Keep the current state machine and callbacks/events unchanged until the async
-   version passes the same tests.
+**Current blocking calls to replace:**
+- `connect()` with timeout → `arc::TcpStream::connect()`
+- `send()`/`sendAll()` with `MSG_NOSIGNAL` → `arc::TcpStream::write()`
+- `recvAll()` with timeout → `arc::TcpStream::read()`
+- `shutdown`/`closesocket` → `arc::TcpStream::close()` (RAII)
+- `select()`/`poll()` for readiness → `arc::TcpStream` is internally non-blocking
 
-### Acceptance criteria
+**Tasks:**
+1. Add a thin `AsyncIpc` wrapper around `arc::TcpStream` that preserves the
+   existing `IpcChannel` interface (`connect`, `sendFrame`, `sendAudioChunk`,
+   `finish`, `outputPath`). This keeps changes isolated from `Recorder` and
+   `Session`.
+2. Implement `AsyncIpc::connect(port, token, cancelFlag)` as a coroutine:
+   ```cpp
+   arc::Future<Result<>> connect(uint16_t port, uint64_t token, std::atomic<bool>& cancel);
+   ```
+   - Use `co_await arc::TcpStream::connect("127.0.0.1", port)`.
+   - Respect `cancel` by checking it before/after each `co_await` and aborting
+     the socket if set.
+3. Implement `sendFrame`/`sendAudioChunk` as coroutines that `co_await
+   stream.write(buffer)`. Handle partial writes internally.
+4. Implement `finish(sentFrames, audioSamples)` as a coroutine that sends the
+   final markers, `co_await` the `FinalStatus` read, then closes the stream.
+4. All functions return `Result<>` or `Result<T>` so errors propagate through
+   the coroutine chain without exceptions.
 
-- No raw `std::jthread` remains in the lifecycle/video path.
-- Cancel during `Starting` still interrupts connect retries promptly.
-- Finalization still waits for both streams and reports the final path.
-- Audio continuity is unchanged.
-- No blocking call runs on an Arc runtime thread.
+**Acceptance:**
+- Unit-test the wrapper (or integration-test via playtest) with a mock helper
+  that accepts connections and echoes back.
+- No blocking Winsock calls remain in `ipc.cpp` when `VAAPI_ASYNC_IPC` is on.
 
-### Verification
+---
 
-- Full recording with audio.
-- Cancel during helper startup.
-- Kill the helper mid-recording.
-- Port collision and connect timeout.
-- Run timing statistics with `debug-timing` enabled and compare p50/p95 values.
+### Step 5.3: Migrate the lifecycle worker to an Arc task
 
-This phase should be developed behind a branch or compile-time switch if
-possible, because it is the highest-risk change in the plan.
+**Files:** `mod/src/recorder.hpp`, `mod/src/recorder.cpp`
+
+**Current flow (blocking):**
+```
+lifecycle(std::stop_token)
+  → spawnHelper (blocking CreateProcess)
+  → ipc.connect (blocking connect + handshake)
+  → ipc.connectAudio (blocking)
+  → state = Recording; reportStarted()
+  → video send loop (blocking send + 1ms sleep)
+  → finish (blocking drain + FinalStatus)
+  → reportCompletion()
+```
+
+**New async flow:**
+```cpp
+#ifdef VAAPI_ASYNC_IPC
+async::TaskHolder<void> m_lifecycleTask;
+#else
+std::jthread m_lifecycle;
+#endif
+
+// In start():
+#ifdef VAAPI_ASYNC_IPC
+m_lifecycleTask.spawn(runLifecycleAsync(session));
+#else
+m_lifecycle = std::jthread([this, session](std::stop_token st) { lifecycle(st); });
+#endif
+
+// Coroutine:
+arc::Future<> runLifecycleAsync(std::shared_ptr<Session> session) {
+    // 1. Spawn helper (still blocking CreateProcess; wrap in spawnBlocking)
+    auto spawnResult = co_await async::runtime().spawnBlocking<bool>(
+        [&] { return spawnHelper(launchInfo, error); });
+    if (!spawnResult) { reportError(...); co_return; }
+
+    // 2. Connect video socket
+    auto connResult = co_await m_ipc.connect(session->settings.port, session->settings.token,
+                                             session->cancelRequested);
+    if (!connResult) { reportError(...); co_return; }
+
+    // 3. Connect audio socket
+    auto audioConn = co_await m_audioIpc.connect(...);
+    if (!audioConn) { reportError(...); co_return; }
+
+    // 4. Handshake + transition to Recording (on main thread)
+    co_await async::waitForMainThread([&] {
+        session->state = RecorderState::Recording;
+        reportStarted();
+    });
+
+    // 5. Video send loop
+    while (!session->cancelRequested && !session->abortRequested) {
+        auto msg = co_await session->queue.waitAsync(); // see Step 5.5
+        if (msg.isDiscard) { /* handle discard */ }
+        else if (msg.isStop) { break; }
+        else {
+            co_await m_ipc.sendFrame(msg.slot);
+            session->queue.release(msg.slot);
+        }
+    }
+
+    // 6. Finalization
+    co_await m_ipc.finish(sentFrames, audioSamples);
+    co_await async::waitForMainThread([&] { reportCompletion(ok, msg, path); });
+}
+```
+
+**Key details:**
+- `spawnHelper` stays blocking (it calls `CreateProcessA`). Run it on the
+  Arc **blocking thread pool** via `async::runtime().spawnBlocking` so it does
+  not stall the async runtime.
+- `queue.waitAsync()` is a new coroutine-friendly waiter (Step 5.5).
+- All main-thread callbacks (`reportStarted`, `reportCompletion`,
+  `reportError`) go through `co_await async::waitForMainThread`.
+- Cancellation: `m_lifecycleTask.cancel()` aborts the coroutine; the
+  `std::atomic<bool>` cancel flags are still checked inside the loop for
+  immediate socket abort.
+
+**Acceptance:**
+- `VAAPI_ASYNC_IPC=ON` build starts a recording, reaches `Recording` state,
+  sends frames, stops, and finalizes with the same output as the `std::jthread`
+  path.
+- Cancel during `Starting` (before handshake completes) still aborts cleanly.
+- Helper kill mid-recording produces a completion event with `ok=false`.
+
+---
+
+### Step 5.4: Make `FrameQueue` awaitable (remove 1 ms polling)
+
+**Files:** `mod/src/recorder.hpp` (`FrameQueue` class), `mod/src/recorder.cpp`
+
+**Current:** `FrameQueue::wait(Message&)` blocks on a `std::condition_variable`.
+The video worker calls it in a loop with no sleep (the condition variable wakes
+on publish/discard/stop). The audio worker polls with 1 ms sleeps.
+
+**New:** Add `arc::Future<Message> waitAsync()` that completes when a message
+is ready. Implementation options:
+- Use `arc::Notify` (from `arc::signal`) inside `FrameQueue`. `publish`,
+  `publishDuplicate`, `requestDiscard`, `stop` call `notify.notifyOne()`.
+  `waitAsync` does `co_await notify.notified()` then dequeues the message.
+- Or use `arc::oneshot::channel`/`arc::mpsc` for the ready queue, but the
+  existing `std::deque<Message>` + mutex is fine with a notify primitive.
+
+```cpp
+#ifdef VAAPI_ASYNC_IPC
+#include <arc/signal.hpp>
+arc::Notify m_notify;
+#endif
+
+void publish(size_t slot, uint64_t gen) {
+    std::lock_guard lock(m_mutex);
+    m_ready.push_back({slot, false, gen});
+    #ifdef VAAPI_ASYNC_IPC
+    m_notify.notifyOne();
+    #else
+    m_notEmpty.notify_one();
+    #endif
+}
+
+#ifdef VAAPI_ASYNC_IPC
+arc::Future<Message> waitAsync() {
+    co_await m_notify.notified();
+    std::lock_guard lock(m_mutex);
+    auto msg = m_ready.front();
+    m_ready.pop_front();
+    co_return msg;
+}
+#endif
+```
+
+**Acceptance:**
+- The video worker coroutine uses `co_await queue.waitAsync()` instead of the
+  blocking `wait()`.
+- No busy-wait or sleep in the video send loop.
+- The synchronous `wait()` remains for the non-async build.
+
+---
+
+### Step 5.5: Migrate the audio socket worker
+
+**Files:** `mod/src/recorder.cpp` (`audioWorker`), `mod/src/audio.hpp/cpp`
+
+**Current:** `audioThread = std::jthread([this, session] { audioWorker(session); })`
+where `audioWorker`:
+1. Waits for the first-frame gate (`audioGateOpen`).
+2. Drains the lock-free `AudioQueue` ring buffer.
+3. Sends chunks via `audioIpc.sendAudioChunk()` (blocking send).
+4. Handles discard/reset via `audioGeneration` atomics.
+5. On final marker, drains DSP tail and sends audio final marker.
+
+**Migration decision:** The audio worker runs independently of the FMOD DSP
+thread (which is lock-free and real-time). It only reads from the ring buffer
+and writes to the socket. This is a good candidate for async migration.
+
+**New flow:**
+```cpp
+arc::Future<> runAudioWorkerAsync(std::shared_ptr<Session> session) {
+    // 1. Wait for first-frame gate (async wait on atomic or Notify)
+    while (!session->audioGateOpen.load(std::memory_order_acquire)) {
+        co_await arc::sleep(asp::Duration::fromMillis(1));
+        if (session->audioAbortRequested.load()) co_return;
+    }
+    session->audioQueue.clearAtProducerHead(); // discard pre-roll
+
+    // 2. Main drain loop
+    while (!session->audioAbortRequested.load()) {
+        auto chunk = session->audioQueue.tryPop();
+        if (!chunk) {
+            co_await arc::sleep(asp::Duration::fromMillis(1));
+            continue;
+        }
+        auto result = co_await session->audioIpc.sendAudioChunk(chunk->data, chunk->samples);
+        if (!result) { /* handle error */ }
+    }
+
+    // 3. Final drain + final marker
+    while (auto chunk = session->audioQueue.tryPop()) {
+        co_await session->audioIpc.sendAudioChunk(chunk->data, chunk->samples);
+    }
+    co_await session->audioIpc.sendFinalMarker(session->audioSamplesSent);
+}
+```
+
+**Spawn from `runLifecycleAsync` after handshake:**
+```cpp
+// Inside runLifecycleAsync, after handshake and before video loop:
+auto audioTask = async::spawn(runAudioWorkerAsync(session));
+// Keep a handle if we need to abort it explicitly, or rely on session
+// shared_ptr lifetime + cancel flags.
+```
+
+**Important:** The FMOD DSP callback (`AudioCapture::read`) must remain
+lock-free and non-blocking. It only pushes to `AudioQueue` — no async runtime
+involvement there.
+
+**Acceptance:**
+- Audio capture works identically: same sample counts, no underruns/overruns
+  compared to the `std::jthread` path.
+- Discard/reset correctly clears the ring and restarts the helper's audio
+  pipeline.
+- Audio final marker carries the correct sample count.
+
+---
+
+### Step 5.6: Remove `std::jthread` and `std::stop_token` plumbing
+
+**Files:** `mod/src/recorder.hpp`, `mod/src/recorder.cpp`
+
+**Tasks:**
+1. When `VAAPI_ASYNC_IPC` is on, replace:
+   - `std::jthread m_lifecycle` → `async::TaskHolder<void> m_lifecycleTask`
+   - `std::jthread audioThread` (in `Session`) → removed; audio task is
+     fire-and-forget from the lifecycle coroutine or held in a
+     `async::TaskHolder<void>` in `Session`.
+   - `std::stop_token` parameters in `lifecycle`, `audioWorker` → removed;
+     cancellation uses `TaskHolder::cancel()` and the existing atomic flags.
+2. Update `Recorder::cancel()` / `stop()` / destructor to call
+   `m_lifecycleTask.cancel()` (which aborts the coroutine) instead of
+   `m_lifecycle.request_stop()`.
+3. Ensure `Recorder` destructor joins/awaits the task (or relies on
+   `TaskHolder` RAII abort).
+
+**Acceptance:**
+- No `std::jthread`, `std::stop_token`, `std::thread`, `std::mutex` (except
+  those protecting non-async state), `std::condition_variable` remain in the
+  hot async path when `VAAPI_ASYNC_IPC=ON`.
+- `Recorder` destruction during recording cleanly aborts the async task and
+  closes sockets.
+
+---
+
+### Step 5.7: Verification matrix
+
+Run every test case twice — once with `VAAPI_ASYNC_IPC=OFF` (baseline) and once
+with `VAAPI_ASYNC_IPC=ON` — and compare results.
+
+| Test case | What to verify |
+|---|---|
+| `flat-record-button` | REC button starts recording, saves MP4+FLAC, notifications fire |
+| `async-start` | Overlap start rejected, startup timing within baseline ±10% |
+| `start-stop-soak` | 10 rapid start/stop cycles complete without leaks |
+| `death-discard` | Death discards current attempt, continues with fresh attempt |
+| `multi-discard` | Multiple deaths in one recording all discard correctly |
+| `manual-restart` | Keybind restart+record works, keybind stop finalizes |
+| `cancel-starting` | Cancel during helper spawn/connect aborts without partial file |
+| `helper-kill` | Kill helper mid-recording → completion event `ok=false` |
+| `port-collision` | Second recording on same port fails cleanly |
+| `audio-only` | `record-audio=false` produces video-only MP4 |
+| `debug-timing` | p50/p95 capture/queue/socket times within baseline ±15% |
+| `force-tps` | With `force-tps` on, frame timing matches baseline |
+
+**Performance gates:**
+- No regression in p95 capture-to-queue handoff time.
+- No increase in frame drops/duplicates.
+- No audio glitches (verified by FLAC checksum against baseline for a
+  deterministic playtest level).
+
+---
+
+### Step 5.8: Flip the default
+
+Once all verification passes:
+1. Change `option(VAAPI_ASYNC_IPC ... ON)` in `CMakeLists.txt`.
+2. Remove the `#ifndef VAAPI_ASYNC_IPC` guards around the old `std::jthread`
+   implementation and delete the blocking code paths.
+3. Remove `VAAPI_ASYNC_IPC` from the codebase; the async implementation
+   becomes the only one.
+
+---
+
+### Acceptance criteria (final)
+
+- No `std::jthread`, `std::stop_token`, `std::this_thread::sleep_for` in the
+  IPC/lifecycle/audio worker code paths.
+- All socket operations use `arc::TcpStream` and coroutines.
+- Blocking `CreateProcessA` runs on the Arc blocking thread pool.
+- `Recorder` lifecycle (start → Recording → Finalizing → Idle, plus Aborting)
+  has identical observable behaviour: same state transitions, same events,
+  same output files, same error messages.
+- All playtest cases pass with the async build.
+- Timing statistics (`debug-timing`) show no meaningful regression.
+
+### Risk mitigations
+
+- **Compile-time switch** keeps the working implementation shippable at all
+  times.
+- **Blocking thread pool** for `spawnHelper` ensures the async runtime is never
+  stalled by process creation.
+- **Audio path stays lock-free** on the FMOD thread; only the socket writer
+  moves to async.
+- **Per-test comparison** against the baseline build catches behavioural drift
+  early.
 
 ---
 
