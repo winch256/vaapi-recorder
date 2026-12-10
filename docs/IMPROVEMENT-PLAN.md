@@ -445,8 +445,10 @@ Implemented in `mod/src/main.cpp` and `mod/src/recorder.*`:
   storage/setters were removed.
 - No public recorder control/query API was added.
 
-Verification: static/source checks in this environment (Geode/Windows build
-toolchain unavailable here, so the in-game/playtest matrix was not rerun).
+Verification (container/scripts, per `docs/PLAYTEST.md`/`docs/TESTING.md`):
+
+- `VAAPI_PLAYTEST=1 ./container/build-mod.sh` (Podman `gd-recorder-build:local`) built and packaged the mod successfully (normal release rebuilt afterward).
+- Playtest harness (`scripts/playtest/run.sh`, dedicated `Geometry Dash Auto Testing` bottle): `--install --case flat-record-button` PASS (50 checks; REC button observed/top-left, no level-info overlap, start/save success notifications, output/status/logs/process/shm clean), `--case async-start` PASS (50 checks; startup/finalize + overlap-start probe rejected), `--case start-stop-soak` PASS (50 checks; 10 start/stop cycles).
 
 ---
 
