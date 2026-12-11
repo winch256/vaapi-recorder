@@ -234,6 +234,15 @@ struct Recorder::Session {
     uint64_t pboNoFree = 0;
 };
 
+void FrameQueue::notifyWaiters() {
+    m_notEmpty.notify_one();
+#ifdef VAAPI_ASYNC_IPC
+    // Must not be called while holding m_mutex: Arc wake paths may run
+    // continuations synchronously, and waitAsync() takes the lock.
+    m_notify.notifyOne();
+#endif
+}
+
 void FrameQueue::reset(size_t depth, size_t frameSize) {
     depth = std::max<size_t>(1, depth);
 
@@ -254,7 +263,7 @@ void FrameQueue::reset(size_t depth, size_t frameSize) {
     }
     m_discardRequested.store(false, std::memory_order_release);
     m_generation.store(0, std::memory_order_release);
-    m_notEmpty.notify_all();
+    notifyWaiters();
 }
 
 void FrameQueue::stop() {
@@ -262,42 +271,53 @@ void FrameQueue::stop() {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_stopping = true;
     }
-    m_notEmpty.notify_all();
+    notifyWaiters();
 }
 
 bool FrameQueue::reserve(size_t& slot, uint64_t& generation) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_stopping) return false;
+    bool wake = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_stopping) return false;
 
-    generation = m_generation.load(std::memory_order_acquire);
-    if (m_free.empty()) {
-        m_ready.push_back({kDuplicate, true, generation});
-        m_notEmpty.notify_one();
-        slot = kDuplicate;
-        return true;
+        generation = m_generation.load(std::memory_order_acquire);
+        if (m_free.empty()) {
+            m_ready.push_back({kDuplicate, true, generation});
+            slot = kDuplicate;
+            wake = true;
+        } else {
+            slot = m_free.back();
+            m_free.pop_back();
+        }
     }
-
-    slot = m_free.back();
-    m_free.pop_back();
+    if (wake) notifyWaiters();
     return true;
 }
 
 void FrameQueue::publish(size_t slot, uint64_t generation) {
     if (slot == kDuplicate) return;
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_stopping) {
-        m_free.push_back(slot);
-        return;
+    bool wake = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_stopping) {
+            m_free.push_back(slot);
+            return;
+        }
+        m_ready.push_back({slot, false, generation});
+        wake = true;
     }
-    m_ready.push_back({slot, false, generation});
-    m_notEmpty.notify_one();
+    if (wake) notifyWaiters();
 }
 
 void FrameQueue::publishDuplicate() {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_stopping) return;
-    m_ready.push_back({kDuplicate, true, m_generation.load(std::memory_order_acquire)});
-    m_notEmpty.notify_one();
+    bool wake = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_stopping) return;
+        m_ready.push_back({kDuplicate, true, m_generation.load(std::memory_order_acquire)});
+        wake = true;
+    }
+    if (wake) notifyWaiters();
 }
 
 void FrameQueue::release(size_t slot) {
@@ -339,7 +359,7 @@ arc::Future<FrameQueue::WaitResult> FrameQueue::waitAsync(Message& out) {
                 co_return WaitResult::Stop;
             }
         }
-        co_await arc::sleep(asp::time::Duration::fromMillis(1));
+        co_await m_notify.notified();
     }
 }
 #endif
@@ -366,7 +386,7 @@ void FrameQueue::requestDiscard() {
         clearLocked();
         m_hasLastFrame = false;
     }
-    m_notEmpty.notify_all();
+    notifyWaiters();
 }
 
 uint8_t* FrameQueue::data(size_t slot) {

@@ -19,7 +19,7 @@
 
 #ifdef VAAPI_ASYNC_IPC
 #include <Geode/utils/async.hpp>
-#include <arc/time/Sleep.hpp>
+#include <arc/signal.hpp>
 #include <arc/runtime/Runtime.hpp>
 #endif
 
@@ -107,9 +107,8 @@ public:
 
     WaitResult wait(Message& out);
 #ifdef VAAPI_ASYNC_IPC
-    /// Async waiter for the Arc runtime. Yields with a short sleep when idle so
-    /// the runtime is never blocked; the 1 ms interval matches the old audio
-    /// worker cadence and keeps wakeup latency well under one frame.
+    /// Async waiter for the Arc runtime. Parks on a Notify so publish/discard/stop
+    /// wake the lifecycle task immediately, with no polling sleep.
     arc::Future<WaitResult> waitAsync(Message& out);
 #endif
     bool consumeDiscard();
@@ -126,6 +125,7 @@ public:
 
 private:
     void clearLocked();
+    void notifyWaiters();
 
     std::vector<std::vector<uint8_t>> m_slots;
     std::vector<size_t> m_free;
@@ -134,6 +134,11 @@ private:
     bool m_hasLastFrame = false;
     std::mutex m_mutex;
     std::condition_variable m_notEmpty;
+#ifdef VAAPI_ASYNC_IPC
+    // Wakes waitAsync() without holding m_mutex. The coroutine rechecks the
+    // queue under the lock after every wake.
+    arc::Notify m_notify;
+#endif
     std::atomic<bool> m_discardRequested{false};
     std::atomic<uint64_t> m_generation{0};
     size_t m_frameSize = 0;

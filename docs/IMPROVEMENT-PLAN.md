@@ -1,6 +1,6 @@
 # Docs-Driven Improvement Plan
 
-Status: Phases 1–4 complete; Phase 5 in progress (Step 5.3 complete; async build video-only until Step 5.5); Phase 6 proposed.
+Status: Phases 1–4 complete; Phase 5 in progress (Steps 5.3–5.4 complete; async build video-only until Step 5.5); Phase 6 proposed.
 
 This plan lists changes to the VAAPI Recorder mod that are directly motivated by
 the Geode documentation in `gd-mod-workspace/docs`. It is intentionally ordered
@@ -690,7 +690,8 @@ arc::Future<> runLifecycleAsync(std::shared_ptr<Session> session) {
   preserve the existing state/event/reporting flow, and still tear down on the
   main thread via `finishSessionState()`.
 - `FrameQueue::waitAsync()` is a 1 ms polling waiter (interim; Step 5.4 should
-  replace it with a real wake so the video wait path has no sleep/poll).
+  replace it with a real wake so the video wait path has no sleep/poll). Done in
+  Step 5.4.
 - Audio capture is intentionally **disabled for `VAAPI_ASYNC_IPC` builds** until
   Step 5.5 migrates the audio worker (the async lifecycle does not drain/send
   PCM). `start()` logs this and forces audio off, so the async build is
@@ -724,19 +725,21 @@ arc::Future<> runLifecycleAsync(std::shared_ptr<Session> session) {
 
 ### Step 5.4: Make `FrameQueue` awaitable (remove 1 ms polling)
 
+**Status:** complete
+
 **Files:** `mod/src/recorder.hpp` (`FrameQueue` class), `mod/src/recorder.cpp`
 
 **Current:** `FrameQueue::wait(Message&)` blocks on a `std::condition_variable`.
 The video worker calls it in a loop with no sleep (the condition variable wakes
 on publish/discard/stop). The audio worker polls with 1 ms sleeps.
 
-**New:** Add `arc::Future<Message> waitAsync()` that completes when a message
-is ready. Implementation options:
-- Use `arc::Notify` (from `arc::signal`) inside `FrameQueue`. `publish`,
-  `publishDuplicate`, `requestDiscard`, `stop` call `notify.notifyOne()`.
-  `waitAsync` does `co_await notify.notified()` then dequeues the message.
-- Or use `arc::oneshot::channel`/`arc::mpsc` for the ready queue, but the
-  existing `std::deque<Message>` + mutex is fine with a notify primitive.
+**New (implemented):** `FrameQueue` owns an `arc::Notify` when
+`VAAPI_ASYNC_IPC` is on. `publish`, `publishDuplicate`, `requestDiscard`, `stop`,
+and the duplicate-marker branch of `reserve()` wake waiters through a shared
+`notifyWaiters()` helper that signals both the condition variable and the Arc
+notify (so the sync and async builds keep the same wake semantics). The notify is
+fired outside `m_mutex`, since Arc wake paths may resume continuations
+synchronously and `waitAsync()` must re-lock the queue.
 
 ```cpp
 #ifdef VAAPI_ASYNC_IPC
@@ -745,25 +748,43 @@ arc::Notify m_notify;
 #endif
 
 void publish(size_t slot, uint64_t gen) {
-    std::lock_guard lock(m_mutex);
-    m_ready.push_back({slot, false, gen});
-    #ifdef VAAPI_ASYNC_IPC
-    m_notify.notifyOne();
-    #else
-    m_notEmpty.notify_one();
-    #endif
+    bool wake = false;
+    {
+        std::lock_guard lock(m_mutex);
+        m_ready.push_back({slot, false, gen});
+        wake = true;
+    }
+    if (wake) notifyWaiters(); // notifies condvar + m_notify (outside lock)
 }
 
 #ifdef VAAPI_ASYNC_IPC
-arc::Future<Message> waitAsync() {
-    co_await m_notify.notified();
-    std::lock_guard lock(m_mutex);
-    auto msg = m_ready.front();
-    m_ready.pop_front();
-    co_return msg;
+arc::Future<WaitResult> waitAsync(Message& out) {
+    for (;;) {
+        {
+            std::lock_guard lock(m_mutex);
+            if (m_discardRequested) co_return WaitResult::Discard;
+            if (!m_ready.empty()) { out = m_ready.front(); m_ready.pop_front(); co_return WaitResult::Frame; }
+            if (m_stopping) co_return WaitResult::Stop;
+        }
+        co_await m_notify.notified();
+    }
 }
 #endif
 ```
+
+**Outcome:**
+- `waitAsync()` now parks on `arc::Notify` instead of a 1 ms polling sleep.
+- The existing `wait()`/condition-variable path remains for the default
+  (`VAAPI_ASYNC_IPC=OFF`) build.
+- The async lifecycle video path already used `co_await queue.waitAsync()` (Step
+  5.3); this removes the sleep/poll from that wait path. The only remaining
+  `arc::sleep(1ms)` in `recorder.cpp` is the async finalization wait for the
+  audio worker to mark `audioDone` (audio worker migration is Step 5.5).
+- `./scripts/run-async-ipc-test.sh` passes. `./container/build-mod.sh` passes
+  with `VAAPI_ASYNC_IPC=OFF` (default) and `VAAPI_ASYNC_IPC=ON`.
+- In-game async playtest smoke (`VAAPI_ASYNC_IPC=ON`, video-only, harness build,
+  installed to playtest bottle): `flat-video` PASS (44 checks; start/record/
+  finalize, MP4/FLAC-status/logs/shm/process clean).
 
 **Acceptance:**
 - The video worker coroutine uses `co_await queue.waitAsync()` instead of the
