@@ -142,6 +142,11 @@ public:
     bool connected() const;
     std::string const& outputPath() const { return m_async.outputPath(); }
 
+#ifdef VAAPI_ASYNC_IPC
+    AsyncIpc& async() { return m_async; }
+    AsyncIpc const& async() const { return m_async; }
+#endif
+
 private:
     AsyncIpc m_async;
 };
@@ -161,6 +166,11 @@ public:
     bool abort(uint32_t generation, std::string& error);
     void close();
     bool connected() const;
+
+#ifdef VAAPI_ASYNC_IPC
+    AsyncAudioIpc& async() { return m_async; }
+    AsyncAudioIpc const& async() const { return m_async; }
+#endif
 
 private:
     AsyncAudioIpc m_async;

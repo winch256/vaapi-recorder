@@ -19,7 +19,8 @@
 
 #ifdef VAAPI_ASYNC_IPC
 #include <Geode/utils/async.hpp>
-// Step 5.2 will add the Arc TCP include once the async IPC worker uses it.
+#include <arc/time/Sleep.hpp>
+#include <arc/runtime/Runtime.hpp>
 #endif
 
 #include "audio.hpp"
@@ -105,6 +106,12 @@ public:
     void release(size_t slot);
 
     WaitResult wait(Message& out);
+#ifdef VAAPI_ASYNC_IPC
+    /// Async waiter for the Arc runtime. Yields with a short sleep when idle so
+    /// the runtime is never blocked; the 1 ms interval matches the old audio
+    /// worker cadence and keeps wakeup latency well under one frame.
+    arc::Future<WaitResult> waitAsync(Message& out);
+#endif
     bool consumeDiscard();
     /// Invalidates queued frames and frees their slots for the next attempt.
     void requestDiscard();
@@ -199,10 +206,17 @@ public:
 private:
     struct Session;
 
+#ifdef VAAPI_ASYNC_IPC
+    arc::Future<> runLifecycleAsync(std::shared_ptr<Session> session);
+    arc::Future<> runVideoWorkerAsync(std::shared_ptr<Session> session);
+    arc::Future<> finalizeAndReportAsync(std::shared_ptr<Session> session, uint32_t sentFrames);
+    void finishSessionStateAsync(std::shared_ptr<Session> session);
+#else
     void lifecycle(std::stop_token stopToken);
     void runSession(std::shared_ptr<Session> session);
     void runVideoWorker(std::shared_ptr<Session> session);
     void audioWorker(std::shared_ptr<Session> session);
+#endif
     void finishSessionState(std::shared_ptr<Session> const& session);
     void teardownCapture(bool flushPending);
     void flushPendingFrames();

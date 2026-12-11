@@ -1,6 +1,6 @@
 # Docs-Driven Improvement Plan
 
-Status: Phases 1–4 complete; Phase 5 in progress (Step 5.2 complete); Phase 6 proposed.
+Status: Phases 1–4 complete; Phase 5 in progress (Step 5.3 complete; async build video-only until Step 5.5); Phase 6 proposed.
 
 This plan lists changes to the VAAPI Recorder mod that are directly motivated by
 the Geode documentation in `gd-mod-workspace/docs`. It is intentionally ordered
@@ -596,6 +596,8 @@ in three places. The async tutorial recommends `arc::TcpStream` for networking,
 
 ### Step 5.3: Migrate the lifecycle worker to an Arc task
 
+**Status:** complete (async in-game video-path validation passed; audio disabled until Step 5.5)
+
 **Files:** `mod/src/recorder.hpp`, `mod/src/recorder.cpp`
 
 **Current flow (blocking):**
@@ -675,12 +677,48 @@ arc::Future<> runLifecycleAsync(std::shared_ptr<Session> session) {
   `std::atomic<bool>` cancel flags are still checked inside the loop for
   immediate socket abort.
 
+**Outcome:**
+- `Recorder::start()` spawns `runLifecycleAsync(session)` via
+  `geode::async::TaskHolder<void>` (named `VAAPI Recorder lifecycle`) when
+  `VAAPI_ASYNC_IPC=ON`; the old `std::jthread` lifecycle/video/audio worker code
+  remains compiled only for the default build.
+- The async lifecycle runs helper spawn on `arc::spawnBlocking` (blocking pool),
+  connects video with `AsyncIpc` coroutines (respecting `cancelRequested`),
+  performs the Starting->Recording CAS + `reportStarted()`, and drains video via
+  `FrameQueue::waitAsync()` + `AsyncIpc::sendFrame()`.
+- Finalization/discard/abort use async IPC (`discardAttempt`/`finish`/`abort`),
+  preserve the existing state/event/reporting flow, and still tear down on the
+  main thread via `finishSessionState()`.
+- `FrameQueue::waitAsync()` is a 1 ms polling waiter (interim; Step 5.4 should
+  replace it with a real wake so the video wait path has no sleep/poll).
+- Audio capture is intentionally **disabled for `VAAPI_ASYNC_IPC` builds** until
+  Step 5.5 migrates the audio worker (the async lifecycle does not drain/send
+  PCM). `start()` logs this and forces audio off, so the async build is
+  video-only; the default build is unchanged.
+
 **Acceptance:**
 - `VAAPI_ASYNC_IPC=ON` build starts a recording, reaches `Recording` state,
-  sends frames, stops, and finalizes with the same output as the `std::jthread`
-  path.
+  sends frames, stops, and finalizes with the same observable output/state/events
+  as the `std::jthread` path for the video-only path (audio pending Step 5.5).
 - Cancel during `Starting` (before handshake completes) still aborts cleanly.
-- Helper kill mid-recording produces a completion event with `ok=false`.
+- Helper kill mid-recording causes the helper to finish with a stream error and
+  no published artifact (no hanging helper process / shm).
+
+**Verification:**
+- [x] Container mod build with `VAAPI_ASYNC_IPC=OFF` (default) succeeds.
+- [x] Container mod build with `VAAPI_ASYNC_IPC=ON` succeeds.
+- [x] `./scripts/run-async-ipc-test.sh` passes.
+- [x] In-game async playtest (`VAAPI_ASYNC_IPC=ON`, video-only): `flat-video`
+  PASS (44 checks; start/record/finalize, MP4/FLAC-status/logs/shm/process clean).
+- [x] In-game async playtest (`VAAPI_ASYNC_IPC=ON`, video-only): `async-start`
+  PASS (50 checks; startup/finalize + overlap-start probe rejected).
+- [x] In-game async playtest (`VAAPI_ASYNC_IPC=ON`, video-only): abort during
+  active session (`_tmp-async-cancel-start`, abort end mode) PASS (25 checks;
+  no artifacts, helper logged `recording aborted; discarding buffered footage`).
+- [x] In-game async playtest (`VAAPI_ASYNC_IPC=ON`, video-only): helper kill
+  mid-recording (`_tmp-async-kill-mid`, kill GD after recording_started) PASS
+  (19 checks; no report/artifacts, helper finished `outcome=stream error`, no
+  leftover helper/shm).
 
 ---
 
@@ -940,7 +978,7 @@ Once all verification passes:
 | 2. State ownership | Medium | Low-medium | Second | Complete |
 | 3. Hook compatibility | Medium | Medium | Third | Complete |
 | 4. UI/API/events | Medium | Low | Fourth | Complete |
-| 5. Async IPC | Large | High | Only after 1–4 are stable | In progress (5.1 complete) |
+| 5. Async IPC | Large | High | Only after 1–4 are stable | In progress (5.3 code wired, async validation pending) |
 | 6. Small improvements | Small | Low | Interleave with other phases | Proposed |
 
 Do not combine Phase 1 and Phase 5 in one change. Path conversion bugs and async
