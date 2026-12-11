@@ -1,6 +1,6 @@
 # Docs-Driven Improvement Plan
 
-Status: Phases 1–4 complete; Phase 5 in progress (Step 5.1 complete); Phase 6 proposed.
+Status: Phases 1–4 complete; Phase 5 in progress (Step 5.2 complete); Phase 6 proposed.
 
 This plan lists changes to the VAAPI Recorder mod that are directly motivated by
 the Geode documentation in `gd-mod-workspace/docs`. It is intentionally ordered
@@ -456,7 +456,7 @@ Verification (container/scripts, per `docs/PLAYTEST.md`/`docs/TESTING.md`):
 
 **Priority:** medium, but large
 **Risk:** high (threading and real-time audio)
-**Status:** in progress (Step 5.1 complete)
+**Status:** in progress (Step 5.2 complete)
 **Primary docs:** `tutorials/async.md`
 
 ### Problem
@@ -531,38 +531,66 @@ in three places. The async tutorial recommends `arc::TcpStream` for networking,
 
 ### Step 5.2: Replace blocking socket API with `arc::TcpStream`
 
-**Files:** `mod/src/ipc.hpp`, `mod/src/ipc.cpp`
+**Status:** complete (commit `87f710e`)
+
+**Files:** `mod/src/ipc.hpp`, `mod/src/ipc.cpp`, `tests/async-ipc/*`, `scripts/run-async-ipc-test.sh`
 
 **Current blocking calls to replace:**
 - `connect()` with timeout → `arc::TcpStream::connect()`
-- `send()`/`sendAll()` with `MSG_NOSIGNAL` → `arc::TcpStream::write()`
-- `recvAll()` with timeout → `arc::TcpStream::read()`
-- `shutdown`/`closesocket` → `arc::TcpStream::close()` (RAII)
+- `send()`/`sendAll()` with `MSG_NOSIGNAL` → `arc::TcpStream::sendAll()`
+- `recvAll()` with timeout → `arc::TcpStream::receiveExact()`
+- `shutdown`/`closesocket` → `arc::TcpStream` destructor (RAII)
 - `select()`/`poll()` for readiness → `arc::TcpStream` is internally non-blocking
 
 **Tasks:**
-1. Add a thin `AsyncIpc` wrapper around `arc::TcpStream` that preserves the
-   existing `IpcChannel` interface (`connect`, `sendFrame`, `sendAudioChunk`,
-   `finish`, `outputPath`). This keeps changes isolated from `Recorder` and
-   `Session`.
-2. Implement `AsyncIpc::connect(port, token, cancelFlag)` as a coroutine:
+1. Add a thin `AsyncIpc`/`AsyncAudioIpc` wrapper around `arc::TcpStream` that
+   preserves the existing `IpcClient`/`AudioIpcClient` interfaces (`connect`,
+   `sendFrame`/`sendPcm`, `finish`, `outputPath`). This keeps changes isolated
+   from `Recorder` and `Session`.
+2. Implement `connect` as a coroutine that retries the Arc loopback connection
+   for the existing 400 × 25 ms window:
    ```cpp
-   arc::Future<Result<>> connect(uint16_t port, uint64_t token, std::atomic<bool>& cancel);
+   arc::Future<arc::Result<>> connect(StreamSettings const& settings,
+                                      std::atomic<bool> const* cancel);
    ```
-   - Use `co_await arc::TcpStream::connect("127.0.0.1", port)`.
-   - Respect `cancel` by checking it before/after each `co_await` and aborting
+   - Use `co_await arc::TcpStream::connect("127.0.0.1:port")`.
+   - Respect `cancel` by checking it before/after each `co_await` and closing
      the socket if set.
-3. Implement `sendFrame`/`sendAudioChunk` as coroutines that `co_await
-   stream.write(buffer)`. Handle partial writes internally.
-4. Implement `finish(sentFrames, audioSamples)` as a coroutine that sends the
-   final markers, `co_await` the `FinalStatus` read, then closes the stream.
-4. All functions return `Result<>` or `Result<T>` so errors propagate through
+3. Implement `sendFrame`/`sendPcm` as coroutines that `co_await
+   stream.sendAll(...)`. Arc handles partial writes internally.
+4. Implement `finish(frames, audioSamples)` as a coroutine that sends the final
+   markers, `co_await` the `FinalStatus` read, then updates `outputPath`.
+5. All functions return `Result<>` or `Result<T>` so errors propagate through
    the coroutine chain without exceptions.
+
+**Outcome:**
+- `AsyncIpc`/`AsyncAudioIpc` now own an `std::optional<arc::TcpStream>` and use
+  Arc v1.6.6 `connect`, `sendAll`, `receiveExact`, and `setNoDelay`; RAII closes
+  the socket. `qsox::initSockets()` is called once for WSAStartup, since Arc
+  does not do it.
+- The existing `IpcClient`/`AudioIpcClient` interfaces remain as thin
+  synchronous facades using `arc::Runtime::blockOn`. The default build keeps the
+  original Winsock implementation unchanged.
+- Cancellation is checked before/after every await; a cancelled operation closes
+  the socket and returns `"recording start was cancelled"`. Protocol framing,
+  retry counts, and user-facing error strings match the blocking path.
+- Async worker wiring is still Step 5.3, so the `VAAPI_ASYNC_IPC=ON` build is
+  not expected to record in-game until the lifecycle task is migrated.
+- Added `tests/async-ipc` with in-process mock video/audio helpers. It covers
+  handshake/path ack, 1 MiB frame streaming (forcing partial writes), reset
+  ack, final status, PCM/reset/final flow, and cancellation before and during
+  connect.
 
 **Acceptance:**
 - Unit-test the wrapper (or integration-test via playtest) with a mock helper
   that accepts connections and echoes back.
 - No blocking Winsock calls remain in `ipc.cpp` when `VAAPI_ASYNC_IPC` is on.
+
+**Verification:**
+- [x] `./scripts/run-async-ipc-test.sh` → `async IPC wrapper test: ok`.
+- [x] Container mod build with `VAAPI_ASYNC_IPC=OFF` (default) succeeds.
+- [x] Container mod build with `VAAPI_ASYNC_IPC=ON` succeeds.
+- [x] Default in-game `flat-video` playtest passes all 44 checks.
 
 ---
 

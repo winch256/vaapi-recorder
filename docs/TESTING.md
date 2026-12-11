@@ -100,6 +100,23 @@ ls /dev/shm/vaapi-recorder-* 2>/dev/null || echo 'no RAM temp files left'
 
 Expected: no leftover `vaapi-recorder-*` files after the helper exits. While an audio recording is active, `/dev/shm/vaapi-recorder-XXXXXX` (video), `.pcm`, and `.log` should exist; the PCM file grows continuously on the dedicated audio socket, and after video finalization a `.mux.mp4` appears briefly. The helper log must report `PCM buffered: N samples, stale 0, gap 0` for a normal run. No output MP4 should appear in `OUTPUT_DIR` until ffmpeg and the RAM mux both succeed.
 
+### Async IPC wrapper test
+
+The `VAAPI_ASYNC_IPC` socket wrapper can be exercised without Wine or the game:
+
+```sh
+./scripts/run-async-ipc-test.sh
+```
+
+The script builds `tests/async-ipc` in the container and runs it against
+in-process mock video/audio helpers. It verifies the handshake and path ack,
+1 MiB frame streaming with partial writes, discard/reset, `FINAL` status,
+PCM/reset/final flow, and cancellation before and during connect. Expected
+output ends with `async IPC wrapper test: ok`.
+
+The async lifecycle wiring itself lands in Step 5.3, so use the default build
+for the in-game playtest matrix until then.
+
 ## 3. Direct-setting and suffix checks
 
 * Repeat the self-test with `--global-quality 1 --async-depth 64 --b-depth 4 --gop 30`.
