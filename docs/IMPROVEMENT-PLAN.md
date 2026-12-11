@@ -163,7 +163,7 @@ Verified in the dedicated playtest bottle:
 
 **Priority:** high
 **Risk:** low-medium
-**Status:** complete
+**Status:** complete (commit `7fb94a1`)
 **Primary docs:** `tutorials/fields.md`
 
 ### Problem
@@ -272,7 +272,7 @@ The existing `death-discard`, `multi-discard`, `manual-restart`,
 
 **Priority:** high
 **Risk:** medium (can break other mods if priorities are chosen poorly)
-**Status:** complete
+**Status:** complete (commit `d070d7a`)
 **Primary docs:** `tutorials/hookpriority.md`, `mods/guidelines-tips.md`
 
 ### Problem
@@ -376,7 +376,7 @@ Implemented in `mod/src/main.cpp`; the ordering is described in
 
 **Priority:** medium
 **Risk:** low
-**Status:** complete
+**Status:** complete (commit `caf0cff`)
 **Primary docs:** `tutorials/buttons.md`, `tutorials/nodetree.md`,
 `tutorials/positioning.md`, `tutorials/layouts.md`, `tutorials/events.md`,
 `mods/dependencies.md`
@@ -456,7 +456,7 @@ Verification (container/scripts, per `docs/PLAYTEST.md`/`docs/TESTING.md`):
 
 **Priority:** medium, but large
 **Risk:** high (threading and real-time audio)
-**Status:** in progress (Step 5.2 complete)
+**Status:** in progress (Step 5.3 complete)
 **Primary docs:** `tutorials/async.md`
 
 ### Problem
@@ -596,7 +596,7 @@ in three places. The async tutorial recommends `arc::TcpStream` for networking,
 
 ### Step 5.3: Migrate the lifecycle worker to an Arc task
 
-**Status:** complete (async in-game video-path validation passed; audio disabled until Step 5.5)
+**Status:** complete (async in-game video-path validation passed; audio disabled until Step 5.5) (commit `7e979f9`)
 
 **Files:** `mod/src/recorder.hpp`, `mod/src/recorder.cpp`
 
