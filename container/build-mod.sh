@@ -29,7 +29,7 @@ podman run --rm \
     -v "$RECORDER_ROOT:/workspace:z" \
     -w /workspace/mod \
     -e HOST_UID="$HOST_UID" -e HOST_GID="$HOST_GID" \
-    -e PLAYTEST_ARG="$PLAYTEST_ARG" \
+    -e BUILD_ARGS="$BUILD_ARGS" \
     "$BUILD_IMAGE" \
     bash -lc 'build win $BUILD_ARGS && chown -R "$HOST_UID:$HOST_GID" /workspace/mod/build-win'
 
