@@ -1,6 +1,6 @@
 # Docs-Driven Improvement Plan
 
-Status: Phases 1–4 complete; Phases 5–6 proposed.
+Status: Phases 1–4 complete; Phase 5 in progress (Step 5.1 complete); Phase 6 proposed.
 
 This plan lists changes to the VAAPI Recorder mod that are directly motivated by
 the Geode documentation in `gd-mod-workspace/docs`. It is intentionally ordered
@@ -456,7 +456,7 @@ Verification (container/scripts, per `docs/PLAYTEST.md`/`docs/TESTING.md`):
 
 **Priority:** medium, but large
 **Risk:** high (threading and real-time audio)
-**Status:** proposed
+**Status:** in progress (Step 5.1 complete)
 **Primary docs:** `tutorials/async.md`
 
 ### Problem
@@ -487,7 +487,9 @@ in three places. The async tutorial recommends `arc::TcpStream` for networking,
 
 ### Step 5.1: Build setup and feature flags
 
-**Files:** `mod/CMakeLists.txt`, `mod/src/recorder.hpp`, `mod/src/recorder.cpp`
+**Status:** complete (commit `d934720`)
+
+**Files:** `mod/CMakeLists.txt`, `mod/src/recorder.hpp`, `mod/src/recorder.cpp`, `container/build-mod.sh`, `mod/mod.json`
 
 **Tasks:**
 1. In `mod/CMakeLists.txt`, before `add_subdirectory($ENV{GEODE_SDK} ...)`:
@@ -503,16 +505,27 @@ in three places. The async tutorial recommends `arc::TcpStream` for networking,
    ```cpp
    #ifdef VAAPI_ASYNC_IPC
    #include <Geode/utils/async.hpp>
-   #include <arc/tcp.hpp>
+   // Step 5.2 adds the Arc TCP include used by the async IPC worker.
    #endif
    ```
 3. Keep the existing `std::jthread` fields (`m_lifecycle`, `audioThread`) in
    `Recorder` and `Session` but guard them with `#ifndef VAAPI_ASYNC_IPC` so both
    implementations can coexist in the same binary during testing.
 
+**Outcome:**
+- `VAAPI_ASYNC_IPC` option/define added; Arc networking is enabled in the async build (`Arc features: time, net` in container configure).
+- Lifecycle/audio worker handles are guarded (`geode::async::TaskHolder<void>` vs `std::jthread`); default path remains the existing `std::jthread` implementation. Async worker wiring is intentionally deferred to Steps 5.2–5.6.
+- `container/build-mod.sh` passes `-DVAAPI_ASYNC_IPC=ON/OFF` explicitly so reused build dirs do not leak the flag.
+- `mod.json` `geode` bumped to `6.1.0` to match the container SDK used for the build check.
+
 **Acceptance:**
 - `cmake -DVAAPI_ASYNC_IPC=ON` configures and builds without errors.
 - Default build (`VAAPI_ASYNC_IPC=OFF`) still uses `std::jthread` and all tests pass.
+
+**Verification:**
+- [x] Container mod build with `VAAPI_ASYNC_IPC=OFF` (default): configured as disabled and packaged `mod/build-win/wing.vaapi-recorder.geode`.
+- [x] Container mod build with `VAAPI_ASYNC_IPC=ON` (clean cache): configured with Arc net enabled and packaged `mod/build-win/wing.vaapi-recorder.geode`.
+- [ ] In-game playtest matrix (not run for this scaffolding-only step).
 
 ---
 
@@ -899,7 +912,7 @@ Once all verification passes:
 | 2. State ownership | Medium | Low-medium | Second | Complete |
 | 3. Hook compatibility | Medium | Medium | Third | Complete |
 | 4. UI/API/events | Medium | Low | Fourth | Complete |
-| 5. Async IPC | Large | High | Only after 1–4 are stable | Proposed |
+| 5. Async IPC | Large | High | Only after 1–4 are stable | In progress (5.1 complete) |
 | 6. Small improvements | Small | Low | Interleave with other phases | Proposed |
 
 Do not combine Phase 1 and Phase 5 in one change. Path conversion bugs and async
