@@ -17,6 +17,11 @@
 #include <utility>
 #include <vector>
 
+#ifdef VAAPI_ASYNC_IPC
+#include <Geode/utils/async.hpp>
+// Step 5.2 will add the Arc TCP include once the async IPC worker uses it.
+#endif
+
 #include "audio.hpp"
 #include "ipc.hpp"
 #include "wine_spawn.hpp"
@@ -208,7 +213,11 @@ private:
 
     std::unique_ptr<RenderTexture> m_renderTexture;
     std::shared_ptr<Session> m_session;
+#ifdef VAAPI_ASYNC_IPC
+    geode::async::TaskHolder<void> m_lifecycleTask;
+#else
     std::jthread m_lifecycle;
+#endif
     std::mutex m_commandMutex;
     std::condition_variable m_commandCv;
     std::shared_ptr<Session> m_pendingSession;

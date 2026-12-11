@@ -168,7 +168,11 @@ struct Recorder::Session {
     AudioQueue audio;
     IpcClient ipc;
     AudioIpcClient audioIpc;
+#ifdef VAAPI_ASYNC_IPC
+    geode::async::TaskHolder<void> audioTask;
+#else
     std::jthread audioThread;
+#endif
     std::atomic<uint32_t> captured{0};
     std::atomic<uint32_t> duplicated{0};
     std::atomic<uint32_t> dropped{0};
@@ -655,9 +659,13 @@ private:
 };
 
 Recorder::Recorder() {
+#ifndef VAAPI_ASYNC_IPC
     m_lifecycle = std::jthread([this](std::stop_token stopToken) {
         lifecycle(std::move(stopToken));
     });
+#else
+    // VAAPI_ASYNC_IPC: lifecycle task is spawned by start() (Step 5.3).
+#endif
 }
 
 Recorder::~Recorder() {
@@ -667,6 +675,9 @@ Recorder::~Recorder() {
         session->audioAbortRequested.store(true, std::memory_order_release);
         session->queue.stop();
     }
+#ifdef VAAPI_ASYNC_IPC
+    m_lifecycleTask.cancel();
+#else
     {
         std::lock_guard<std::mutex> lock(m_commandMutex);
         m_shutdown = true;
@@ -674,6 +685,7 @@ Recorder::~Recorder() {
     m_commandCv.notify_all();
     m_lifecycle.request_stop();
     if (m_lifecycle.joinable()) m_lifecycle.join();
+#endif
 }
 
 RecorderState Recorder::state() const {
@@ -1235,12 +1247,23 @@ void Recorder::runSession(std::shared_ptr<Session> session) {
     }
 
     if (session->settings.audioEnabled) {
+#ifdef VAAPI_ASYNC_IPC
+        // Step 5.5 will migrate the audio worker to an Arc task.
+        // For now Step 5.1 only sets up build flags/includes/types.
+        // Keep audio disabled in the async build until the worker is migrated.
+        (void)session;
+#else
         session->audioThread = std::jthread([this, session] { audioWorker(session); });
+#endif
     }
     reportStarted();
     runVideoWorker(session);
 
+#ifdef VAAPI_ASYNC_IPC
+    // Step 5.5: audio task join/cancel will go here.
+#else
     if (session->audioThread.joinable()) session->audioThread.join();
+#endif
     session->ipc.close();
     session->audioIpc.close();
     finishSessionState(session);

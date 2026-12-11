@@ -6,6 +6,7 @@ set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 project(VAAPIRecorder VERSION 0.1.0 LANGUAGES CXX)
 
 option(VAAPI_PLAYTEST "Build the deterministic in-game playtest harness" OFF)
+option(VAAPI_ASYNC_IPC "Use Arc async for IPC workers" OFF)
 
 file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS src/*.cpp)
 # The harness is opt-in. Keep it out of normal release builds even though the
@@ -24,6 +25,18 @@ if (VAAPI_PLAYTEST)
     message(STATUS "VAAPI playtest harness: enabled")
 else()
     message(STATUS "VAAPI playtest harness: disabled")
+endif()
+
+if (VAAPI_ASYNC_IPC)
+    # Step 5.1: enable Arc networking. Actual async IPC code lands in 5.2+.
+    # NOTE: manual `cmake -DVAAPI_ASYNC_IPC=ON` reconfigure may hit a Geode SDK
+    # alias-target compile_definitions issue in this container; the geode-cli
+    # `build` flow (used by container/build-mod.sh) works with an existing cache.
+    set(ARC_FEATURE_NET ON CACHE BOOL "" FORCE)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE VAAPI_ASYNC_IPC)
+    message(STATUS "VAAPI async IPC: enabled (ARC_FEATURE_NET)")
+else()
+    message(STATUS "VAAPI async IPC: disabled (std::jthread)")
 endif()
 
 if (WIN32)
