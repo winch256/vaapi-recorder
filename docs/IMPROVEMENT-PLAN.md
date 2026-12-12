@@ -900,7 +900,7 @@ involvement there.
 
 ### Step 5.6: Remove `std::jthread` and `std::stop_token` plumbing
 
-**Status:** complete (async in-game startup/abort smoke passed)
+**Status:** complete (async in-game startup/abort smoke passed; commit `a2f53c4`)
 
 **Files:** `mod/src/recorder.hpp`, `mod/src/recorder.cpp`
 
