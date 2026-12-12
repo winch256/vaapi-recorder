@@ -1,6 +1,6 @@
 # Docs-Driven Improvement Plan
 
-Status: Phases 1–4 complete; Phase 5 in progress (Steps 5.3–5.4 complete; async build video-only until Step 5.5); Phase 6 proposed.
+Status: Phases 1–4 complete; Phase 5 in progress (Steps 5.3–5.5 complete; default remains the `std::jthread` path until Step 5.8); Phase 6 proposed.
 
 This plan lists changes to the VAAPI Recorder mod that are directly motivated by
 the Geode documentation in `gd-mod-workspace/docs`. It is intentionally ordered
@@ -456,7 +456,7 @@ Verification (container/scripts, per `docs/PLAYTEST.md`/`docs/TESTING.md`):
 
 **Priority:** medium, but large
 **Risk:** high (threading and real-time audio)
-**Status:** in progress (Step 5.3 complete)
+**Status:** in progress (Steps 5.3–5.5 complete)
 **Primary docs:** `tutorials/async.md`
 
 ### Problem
@@ -777,9 +777,9 @@ arc::Future<WaitResult> waitAsync(Message& out) {
 - The existing `wait()`/condition-variable path remains for the default
   (`VAAPI_ASYNC_IPC=OFF`) build.
 - The async lifecycle video path already used `co_await queue.waitAsync()` (Step
-  5.3); this removes the sleep/poll from that wait path. The only remaining
-  `arc::sleep(1ms)` in `recorder.cpp` is the async finalization wait for the
-  audio worker to mark `audioDone` (audio worker migration is Step 5.5).
+  5.3); this removes the sleep/poll from that wait path. The remaining 1 ms
+  finalization poll for the audio worker was replaced by an `arc::Notify` wait in
+  Step 5.5.
 - `./scripts/run-async-ipc-test.sh` passes. `./container/build-mod.sh` passes
   with `VAAPI_ASYNC_IPC=OFF` (default) and `VAAPI_ASYNC_IPC=ON`.
 - In-game async playtest smoke (`VAAPI_ASYNC_IPC=ON`, video-only, harness build,
@@ -795,6 +795,8 @@ arc::Future<WaitResult> waitAsync(Message& out) {
 ---
 
 ### Step 5.5: Migrate the audio socket worker
+
+**Status:** complete (async in-game audio/discard/abort validation passed)
 
 **Files:** `mod/src/recorder.cpp` (`audioWorker`), `mod/src/audio.hpp/cpp`
 
@@ -857,6 +859,42 @@ involvement there.
 - Discard/reset correctly clears the ring and restarts the helper's audio
   pipeline.
 - Audio final marker carries the correct sample count.
+
+**Outcome:**
+- `runAudioWorkerAsync()` is spawned through `Session::audioTask` from
+  `runLifecycleAsync()` after the handshake/state transition and before the
+  video worker. The default (`VAAPI_ASYNC_IPC=OFF`) build still uses
+  `audioThread`/`audioWorker()` unchanged.
+- The async worker ports the jthread semantics directly: first-frame gate wait,
+  reset-generation handling, ring drain via `sendPcm`, abort marker, final ring
+  drain, and the final marker using the exact `audioSamplesSent` count. The FMOD
+  DSP tap (`AudioCapture::read`/`process`) is untouched and remains lock-free.
+- `Session::audioDoneNotify` wakes finalization and session teardown as soon as
+  the audio task publishes `audioDone`. The existing 5-second bound remains, but
+  the 1 ms `arc::sleep` polling loop is gone. Teardown waits for the audio task
+  before closing `audioIpc`, and cancels it if the bound expires.
+- Once the video/audio handshakes complete, the async sockets stop honoring the
+  startup cancel flag. An intentional cancel therefore finishes the current
+  frame/PCM chunk and sends clean ABORT markers instead of leaving a truncated
+  payload or reporting a recorder error.
+- The async build no longer disables audio in `start()` or
+  `runLifecycleAsync()`; both builds now start `AudioCapture` identically.
+
+**Verification:**
+- [x] Container mod build with `VAAPI_ASYNC_IPC=OFF` (default) succeeds.
+- [x] Container mod build with `VAAPI_ASYNC_IPC=ON` succeeds.
+- [x] `./scripts/run-async-ipc-test.sh` → `async IPC wrapper test: ok`.
+- [x] Async in-game audio (`VAAPI_ASYNC_IPC=ON`): `flat-audio` PASS (44
+  checks; MP4+FLAC, non-silent audio, status/logs/shm/process clean).
+- [x] Async discard/reset: `death-discard` PASS (48 checks), `multi-discard`
+  PASS (48 checks), `pbo-queue1-audio` PASS (51 checks).
+- [x] Async stop/abort: `stop-after-frames` PASS (47 checks),
+  `start-stop-soak` PASS (50 checks), `abort-mid-recording` PASS (25 checks;
+  helper logged `recording aborted`), `quit-abort` PASS (26 checks).
+- [x] Async startup/teardown regression smoke: `async-start` PASS (50 checks)
+  and `kill-mid-recording` PASS (19 checks).
+- [x] Sync baseline (`VAAPI_ASYNC_IPC=OFF`): `flat-audio` PASS (44 checks) and
+  `multi-discard` PASS (48 checks).
 
 ---
 

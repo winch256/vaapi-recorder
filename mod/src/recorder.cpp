@@ -15,6 +15,10 @@
 #include <string_view>
 #include <thread>
 
+#ifdef VAAPI_ASYNC_IPC
+#include <arc/time/Timeout.hpp>
+#endif
+
 namespace {
 
 void postStateChange(vaapi_recorder::RecorderState oldState,
@@ -170,6 +174,9 @@ struct Recorder::Session {
     AudioIpcClient audioIpc;
 #ifdef VAAPI_ASYNC_IPC
     geode::async::TaskHolder<void> audioTask;
+    // Wakes the video finalizer and lifecycle teardown as soon as the audio
+    // task publishes the final sample count, instead of polling audioDone.
+    arc::Notify audioDoneNotify;
 #else
     std::jthread audioThread;
 #endif
@@ -716,6 +723,12 @@ Recorder::~Recorder() {
         session->abortRequested.store(true, std::memory_order_release);
         session->audioAbortRequested.store(true, std::memory_order_release);
         session->queue.stop();
+#ifdef VAAPI_ASYNC_IPC
+        // The audio task holds its own Session reference, so cancel it directly
+        // rather than waiting for the Session to be destroyed.
+        session->audioTask.cancel();
+        session->audioDoneNotify.notifyOne();
+#endif
     }
 #ifdef VAAPI_ASYNC_IPC
     m_lifecycleTask.cancel();
@@ -893,18 +906,29 @@ void Recorder::finishSessionStateAsync(std::shared_ptr<Session> session) {
     finishSessionState(std::move(session));
 }
 
+arc::Future<bool> Recorder::waitForAudioDoneAsync(std::shared_ptr<Session> session) {
+    // Use one overall deadline, so a spurious or early wake cannot extend the
+    // bound. The notify is only a wake-up; audioDone is the source of truth.
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    while (!session->audioDone.load(std::memory_order_acquire)) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - Clock::now());
+        if (remaining.count() <= 0) co_return false;
+        auto result = co_await arc::timeout(
+            asp::time::Duration::fromMillis(static_cast<uint64_t>(remaining.count())),
+            session->audioDoneNotify.notified());
+        if (!result) co_return false;
+    }
+    co_return true;
+}
+
 arc::Future<> Recorder::finalizeAndReportAsync(std::shared_ptr<Session> session, uint32_t sentFrames) {
     // The audio worker owns the final sample count. Wait for its drain (the
     // helper rejects a FINAL whose counts do not match), but never block the
     // runtime forever if the audio socket is wedged.
     uint64_t audioSamples = 0;
     if (session->settings.audioEnabled) {
-        const auto deadline = Clock::now() + std::chrono::seconds(5);
-        while (!session->audioDone.load(std::memory_order_acquire) &&
-               Clock::now() < deadline) {
-            co_await arc::sleep(asp::time::Duration::fromMillis(1));
-        }
-        if (!session->audioDone.load(std::memory_order_acquire)) {
+        if (!co_await waitForAudioDoneAsync(session)) {
             geode::log::warn("Audio worker did not finish before FINAL; sending current count");
         }
         audioSamples = session->audioSamplesSent.load(std::memory_order_acquire);
@@ -936,15 +960,161 @@ arc::Future<> Recorder::finalizeAndReportAsync(std::shared_ptr<Session> session,
     co_return;
 }
 
+arc::Future<> Recorder::runAudioWorkerAsync(std::shared_ptr<Session> session) {
+    const uint32_t channels = session->settings.audioChannels;
+    constexpr uint32_t kChunkFrames = 4096;
+    session->audioScratch.resize(static_cast<size_t>(kChunkFrames) * channels);
+
+    uint64_t sent = 0;
+    uint32_t generation = 0;
+
+    auto fail = [this, session](std::string const& message) {
+        session->audioAbortRequested.store(true, std::memory_order_release);
+        session->abortRequested.store(true, std::memory_order_release);
+        session->queue.stop();
+        RecorderState expected = RecorderState::Recording;
+        m_state.compare_exchange_strong(expected, RecorderState::Aborting,
+                                        std::memory_order_acq_rel);
+        reportError(message);
+    };
+    // A send/reset that observes the session stopping is not an error: the
+    // abort path should report once, not turn an intentional cancel into a
+    // user-visible failure.
+    auto stopping = [session] {
+        return session->audioAbortRequested.load(std::memory_order_acquire) ||
+               session->cancelRequested.load(std::memory_order_acquire);
+    };
+
+    // Discard changes arrive from the game thread. Both streams carry the
+    // same generation so the helper can drop in-flight stale PCM safely.
+    auto applyReset = [&]() -> arc::Future<bool> {
+        generation = session->resetGeneration.load(std::memory_order_acquire);
+        auto resetResult = co_await session->audioIpc.async().reset(generation);
+        if (!resetResult) {
+            if (!stopping()) {
+                auto resetError = resetResult.unwrapErr();
+                fail(resetError.empty() ? "failed to reset audio stream" : resetError);
+            }
+            co_return false;
+        }
+        sent = 0;
+        session->audioSamplesSent.store(0, std::memory_order_release);
+        co_return true;
+    };
+
+    auto pump = [&]() -> arc::Future<bool> {
+        const uint32_t got = session->audio.read(session->audioScratch.data(), kChunkFrames);
+        if (got == 0) co_return true;
+
+        // A reset may have landed while the samples were being copied.
+        if (session->resetGeneration.load(std::memory_order_acquire) != generation) {
+            const bool resetOk = co_await applyReset();
+            co_return resetOk;
+        }
+        const auto bytes = static_cast<size_t>(got) * channels * sizeof(float);
+        const auto audioSendBegin = session->timingEnabled ? Clock::now() : Clock::time_point{};
+        auto sendResult = co_await session->audioIpc.async().sendPcm(
+            reinterpret_cast<uint8_t const*>(session->audioScratch.data()), bytes,
+            generation, sent);
+        if (session->timingEnabled) {
+            session->audioSocketSend.record(Clock::now() - audioSendBegin);
+        }
+        if (!sendResult) {
+            if (!stopping()) {
+                auto sendError = sendResult.unwrapErr();
+                fail(sendError.empty() ? "failed to send PCM" : sendError);
+            }
+            co_return false;
+        }
+        sent += got;
+        session->audioSamplesSent.store(sent, std::memory_order_release);
+        co_return true;
+    };
+
+    while (!session->audioAbortRequested.load(std::memory_order_acquire)) {
+        if (!session->audioGateOpen.load(std::memory_order_acquire)) {
+            // Nothing has been captured yet, so any PCM in the ring is
+            // pre-roll. Do not publish it before video frame 0 exists.
+            if (session->captureStopped.load(std::memory_order_acquire)) break;
+            co_await arc::sleep(asp::time::Duration::fromMillis(1));
+            continue;
+        }
+        if (session->resetGeneration.load(std::memory_order_acquire) != generation) {
+            if (!co_await applyReset()) break;
+        }
+        if (!co_await pump()) break;
+        if (!session->audio.hasPending()) {
+            // captureStopped is published only after the DSP has been removed,
+            // so once it is set and the ring is empty this is the real tail.
+            if (session->captureStopped.load(std::memory_order_acquire)) break;
+            co_await arc::sleep(asp::time::Duration::fromMillis(1));
+        }
+    }
+
+    if (session->audioAbortRequested.load(std::memory_order_acquire)) {
+        auto abortResult = co_await session->audioIpc.async().abort(
+            session->resetGeneration.load(std::memory_order_acquire));
+        if (!abortResult) {
+            auto abortError = abortResult.unwrapErr();
+            if (!abortError.empty()) {
+                geode::log::warn("Could not abort audio stream: {}", abortError);
+            }
+        }
+    } else {
+        // The DSP has been stopped by teardown(); drain whatever it already
+        // published, then tell the helper that the audio tail is complete.
+        if (!session->audioGateOpen.load(std::memory_order_acquire)) {
+            // A stop before the first frame produced no video; discard the
+            // startup pre-roll instead of muxing audio with no picture.
+            session->audio.clear();
+        }
+        for (;;) {
+            const uint32_t got = session->audio.read(session->audioScratch.data(), kChunkFrames);
+            if (got == 0) break;
+            const auto bytes = static_cast<size_t>(got) * channels * sizeof(float);
+            const auto audioSendBegin = session->timingEnabled ? Clock::now() : Clock::time_point{};
+            auto sendResult = co_await session->audioIpc.async().sendPcm(
+                reinterpret_cast<uint8_t const*>(session->audioScratch.data()), bytes,
+                generation, sent);
+            if (session->timingEnabled) {
+                session->audioSocketSend.record(Clock::now() - audioSendBegin);
+            }
+            if (!sendResult) {
+                if (!stopping()) {
+                    auto sendError = sendResult.unwrapErr();
+                    fail(sendError.empty() ? "failed to drain PCM" : sendError);
+                }
+                break;
+            }
+            sent += got;
+            session->audioSamplesSent.store(sent, std::memory_order_release);
+        }
+        auto finishResult = co_await session->audioIpc.async().finish(
+            session->resetGeneration.load(std::memory_order_acquire), sent);
+        if (!finishResult) {
+            auto finishError = finishResult.unwrapErr();
+            if (!finishError.empty()) reportError(finishError);
+        }
+    }
+    session->audioDone.store(true, std::memory_order_release);
+    session->audioDoneNotify.notifyOne();
+    co_return;
+}
+
 arc::Future<> Recorder::runVideoWorkerAsync(std::shared_ptr<Session> session) {
     geode::utils::thread::setName("VAAPI Recorder IPC");
 
     auto abortSession = [this, session](std::string const& message, uint32_t sent) -> arc::Future<> {
+        // A socket failure caused by an intentional cancel is not an error;
+        // the helper still needs the abort marker, but the user should not see
+        // a recorder failure for a take they already discarded.
+        const bool stopping = session->cancelRequested.load(std::memory_order_acquire) ||
+                              session->abortRequested.load(std::memory_order_acquire);
         session->abortRequested.store(true, std::memory_order_release);
         session->audioAbortRequested.store(true, std::memory_order_release);
         session->queue.stop();
         session->ipc.close();
-        reportError(message);
+        if (!stopping) reportError(message);
         logFrameStats(*session, sent);
         RecorderState expected = RecorderState::Recording;
         m_state.compare_exchange_strong(expected, RecorderState::Aborting,
@@ -1170,20 +1340,31 @@ arc::Future<> Recorder::runLifecycleAsync(std::shared_ptr<Session> session) {
             session->startupAudioConnectMs, session->startupSetupMs);
     }
 
-    // Step 5.5 migrates the audio worker to an Arc task. The async lifecycle
-    // path does not drain/send PCM yet, so start() disables audio capture for
-    // VAAPI_ASYNC_IPC builds (video-only until Step 5.5).
+    // The audio task runs independently of the FMOD DSP thread. It only reads
+    // the lock-free ring and writes the dedicated PCM socket, so it can live on
+    // the Arc runtime just like the video worker.
     if (session->settings.audioEnabled) {
-        geode::log::warn("VAAPI_ASYNC_IPC build: audio is disabled until Step 5.5 migrates the audio worker");
-        session->audioDone.store(true, std::memory_order_release);
-        session->audioAbortRequested.store(true, std::memory_order_release);
-        session->settings.audioEnabled = false;
-        session->settings.audioSampleRate = 0;
-        session->settings.audioChannels = 0;
+        auto audioSession = session;
+        session->audioTask.spawn(
+            "VAAPI Recorder audio",
+            [this, audioSession]() { return runAudioWorkerAsync(audioSession); },
+            []() {}
+        );
     }
 
     reportStarted();
     co_await runVideoWorkerAsync(session);
+
+    // In the normal path finalizeAndReportAsync() already waited for the audio
+    // tail before sending FINAL. On abort, the video worker only sets the abort
+    // flag, so wait for the audio task to send its abort marker before closing
+    // the socket under it.
+    if (session->settings.audioEnabled) {
+        if (!co_await waitForAudioDoneAsync(session)) {
+            geode::log::warn("Audio worker did not finish before session teardown; cancelling it");
+            session->audioTask.cancel();
+        }
+    }
 
     session->ipc.close();
     session->audioIpc.close();
@@ -1253,15 +1434,6 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
     session->finalize.setEnabled(session->timingEnabled);
 
     if (session->settings.audioEnabled) {
-#ifdef VAAPI_ASYNC_IPC
-        // Step 5.5 migrates the audio worker to an Arc task. Until then the
-        // async lifecycle has no audio drain; disable audio capture to avoid a
-        // dangling DSP/ring with no socket consumer.
-        geode::log::warn("VAAPI_ASYNC_IPC: audio capture disabled until Step 5.5 migrates the audio worker");
-        session->settings.audioEnabled = false;
-        session->settings.audioSampleRate = 0;
-        session->settings.audioChannels = 0;
-#else
         uint32_t rate = 0;
         uint32_t channels = 0;
         if (!AudioCapture::get().start(&session->audio, rate, channels, error)) {
@@ -1271,7 +1443,6 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
         }
         session->settings.audioSampleRate = rate;
         session->settings.audioChannels = channels;
-#endif
     } else {
         session->settings.audioSampleRate = 0;
         session->settings.audioChannels = 0;
@@ -1618,23 +1789,12 @@ void Recorder::runSession(std::shared_ptr<Session> session) {
     }
 
     if (session->settings.audioEnabled) {
-#ifdef VAAPI_ASYNC_IPC
-        // Step 5.5 will migrate the audio worker to an Arc task.
-        // For now Step 5.1 only sets up build flags/includes/types.
-        // Keep audio disabled in the async build until the worker is migrated.
-        (void)session;
-#else
         session->audioThread = std::jthread([this, session] { audioWorker(session); });
-#endif
     }
     reportStarted();
     runVideoWorker(session);
 
-#ifdef VAAPI_ASYNC_IPC
-    // Step 5.5: audio task join/cancel will go here.
-#else
     if (session->audioThread.joinable()) session->audioThread.join();
-#endif
     session->ipc.close();
     session->audioIpc.close();
     finishSessionState(session);

@@ -19,7 +19,7 @@
 
 #ifdef VAAPI_ASYNC_IPC
 #include <Geode/utils/async.hpp>
-#include <arc/signal.hpp>
+#include <arc/sync/Notify.hpp>
 #include <arc/runtime/Runtime.hpp>
 #endif
 
@@ -214,6 +214,10 @@ private:
 #ifdef VAAPI_ASYNC_IPC
     arc::Future<> runLifecycleAsync(std::shared_ptr<Session> session);
     arc::Future<> runVideoWorkerAsync(std::shared_ptr<Session> session);
+    arc::Future<> runAudioWorkerAsync(std::shared_ptr<Session> session);
+    /// Waits for the audio task to publish its final sample count. The bound
+    /// keeps a wedged audio socket from holding the session open forever.
+    arc::Future<bool> waitForAudioDoneAsync(std::shared_ptr<Session> session);
     arc::Future<> finalizeAndReportAsync(std::shared_ptr<Session> session, uint32_t sentFrames);
     void finishSessionStateAsync(std::shared_ptr<Session> session);
 #else

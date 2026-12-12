@@ -169,6 +169,10 @@ arc::Future<arc::Result<>> AsyncIpc::connect(StreamSettings const& settings,
 
     geode::log::debug("IPC connected to native helper on port {} -> {}",
                       settings.port, m_outputPath);
+    // Startup cancellation is handled. From here the worker can only abort on
+    // a clean message boundary; letting an in-flight frame fail halfway would
+    // leave the helper reading payload bytes as headers.
+    m_cancel = nullptr;
     co_return arc::Ok();
 }
 
@@ -272,7 +276,6 @@ arc::Future<arc::Result<>> AsyncIpc::abort() {
     control.type = static_cast<uint32_t>(MessageType::Video);
 
     if (auto sent = co_await sendAll(&control, sizeof(control)); !sent) {
-        if (cancelled()) co_return cancelError();
         close();
         co_return arc::Err(std::string("failed to request recording discard"));
     }
@@ -409,6 +412,10 @@ arc::Future<arc::Result<>> AsyncAudioIpc::connect(uint16_t port, uint64_t token,
     }
 
     geode::log::debug("Audio IPC connected to native helper on port {}", port);
+    // As with the video stream, cancellation is a startup concern. Once the
+    // connection is established the audio worker aborts between PCM chunks so
+    // the helper never sees a truncated payload.
+    m_cancel = nullptr;
     co_return arc::Ok();
 }
 
