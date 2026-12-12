@@ -29,7 +29,6 @@ add_executable(async_ipc_test
     ../../mod/src/ipc.cpp
 )
 
-target_compile_definitions(async_ipc_test PRIVATE VAAPI_ASYNC_IPC)
 target_include_directories(async_ipc_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/stub
     ${CMAKE_CURRENT_SOURCE_DIR}/../../mod/src

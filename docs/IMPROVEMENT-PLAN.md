@@ -1,6 +1,6 @@
 # Docs-Driven Improvement Plan
 
-Status: Phases 1–4 complete; Phase 5 in progress (Steps 5.3–5.7 complete; default remains the `std::jthread` path until Step 5.8); Phase 6 proposed.
+Status: Phases 1–5 complete; Phase 6 proposed.
 
 This plan lists changes to the VAAPI Recorder mod that are directly motivated by
 the Geode documentation in `gd-mod-workspace/docs`. It is intentionally ordered
@@ -456,15 +456,20 @@ Verification (container/scripts, per `docs/PLAYTEST.md`/`docs/TESTING.md`):
 
 **Priority:** medium, but large
 **Risk:** high (threading and real-time audio)
-**Status:** in progress (Steps 5.3–5.6 complete)
+**Status:** complete
 **Primary docs:** `tutorials/async.md`
+
+> Historical note: Steps 5.1–5.7 below describe the migration as it was staged
+> behind the temporary `VAAPI_ASYNC_IPC` switch and the old `std::jthread`
+> path. Step 5.8 removed both; the async implementation is the only one in the
+> current tree.
 
 ### Problem
 
-The recorder owns two `std::jthread`s (`m_lifecycle` in `Recorder` and
-`audioThread` in `Session`), uses blocking Winsock2 socket operations (connect,
-send, recv with timeouts), and busy-waits with `std::this_thread::sleep_for(1ms)`
-in three places. The async tutorial recommends `arc::TcpStream` for networking,
+Before this phase, the recorder owned two `std::jthread`s (`m_lifecycle` in
+`Recorder` and `audioThread` in `Session`), used blocking Winsock2 socket
+operations (connect, send, recv with timeouts), and busy-waited with
+`std::this_thread::sleep_for(1ms)` in three places. The async tutorial recommends `arc::TcpStream` for networking,
 `arc::sleep` for waiting, and `async::TaskHolder` for object-bound task lifetimes.
 
 ### High-level strategy
@@ -995,18 +1000,53 @@ with `VAAPI_ASYNC_IPC=ON` — and compare results.
 - No p95 capture-to-queue/handoff regression in the `async-start` timing case (0.831 -> 0.895 ms p95 frame). Other pbo timing cases stayed in the same range but are noisier; all passed their suite checks.
 - Audio was non-silent and frame/audio counts matched in audio cases. Deterministic FLAC stream bytes were not bit-identical across OFF/ON runs (same sample count/duration, different bytes), so audio was validated by the suite's non-silent/decode/count checks rather than checksum equality.
 
-**Harness note:** `scripts/playtest/run.py --build` now forwards `VAAPI_ASYNC_IPC=1` when set (defaults OFF) so OFF/ON Step 5.7 matrices can be rebuilt consistently.
+**Harness note:** `scripts/playtest/run.py --build` forwarded `VAAPI_ASYNC_IPC=1` when set (defaults OFF) so OFF/ON Step 5.7 matrices could be rebuilt consistently. Step 5.8 removed that forwarding; `--build` now only enables the playtest harness.
 
 ---
 
 ### Step 5.8: Flip the default
 
-Once all verification passes:
-1. Change `option(VAAPI_ASYNC_IPC ... ON)` in `CMakeLists.txt`.
+**Status:** complete.
+
+**Files:** `mod/CMakeLists.txt`, `mod/src/recorder.hpp`,
+`mod/src/recorder.cpp`, `mod/src/ipc.hpp`, `mod/src/ipc.cpp`,
+`tests/async-ipc/*`, `container/build-mod.sh`, `scripts/playtest/run.py`,
+`docs/ARCHITECTURE.md`, `docs/TESTING.md`
+
+**Tasks:**
+1. Remove the `VAAPI_ASYNC_IPC` option/define from `CMakeLists.txt`; always
+   enable `ARC_FEATURE_NET`.
 2. Remove the `#ifndef VAAPI_ASYNC_IPC` guards around the old `std::jthread`
    implementation and delete the blocking code paths.
 3. Remove `VAAPI_ASYNC_IPC` from the codebase; the async implementation
    becomes the only one.
+
+**Outcome:**
+- `VAAPI_ASYNC_IPC` and the `std::jthread`/`std::stop_token` implementation are
+  gone. The mod always enables `ARC_FEATURE_NET` and spawns the lifecycle and
+  audio workers as `async::TaskHolder` tasks.
+- `ipc.hpp`/`ipc.cpp` now expose only `AsyncIpc`/`AsyncAudioIpc`; the blocking
+  Winsock implementation and the `blockOn` synchronous facades were deleted.
+  `Session` holds the async clients directly.
+- `FrameQueue` no longer has a condition-variable `wait()`; the lifecycle task
+  uses only `waitAsync()` on the Arc notify.
+- The build scripts no longer pass or forward the switch. The host-side
+  `tests/async-ipc` now exercises the coroutine wrappers directly.
+- `docs/ARCHITECTURE.md` and `docs/TESTING.md` describe the async-only worker
+  model.
+
+**Verification:**
+- [x] `./scripts/run-async-ipc-test.sh` → `async IPC wrapper test: ok`.
+- [x] `./container/build-mod.sh` (release, harness off) and
+  `VAAPI_PLAYTEST=1 ./container/build-mod.sh` both configure, compile, and
+  package with no `VAAPI_ASYNC_IPC` define.
+- [x] Full in-game playtest matrix: 29/29 cases PASS with the async-only build,
+  including `flat-video`, `flat-audio`, `pbo-queue1-audio`, `death-discard`,
+  `multi-discard`, abort/kill/quit teardown, and `start-stop-soak`.
+- [x] Force-TPS frame/duration consistency: on=444 frames/7.400 s,
+  off=444 frames/7.400 s.
+- [x] `grep` finds no `VAAPI_ASYNC_IPC`, `std::jthread`, or `std::stop_token`
+  in `mod/src`, `tests/async-ipc`, `container`, or `scripts`.
 
 ---
 
@@ -1024,8 +1064,9 @@ Once all verification passes:
 
 ### Risk mitigations
 
-- **Compile-time switch** keeps the working implementation shippable at all
-  times.
+- **Compatibility window:** the temporary compile-time switch kept the old
+  implementation shippable while the async path was validated; Step 5.8 removed
+  it only after the Step 5.7 test matrix passed.
 - **Blocking thread pool** for `spawnHelper` ensures the async runtime is never
   stalled by process creation.
 - **Audio path stays lock-free** on the FMOD thread; only the socket writer
@@ -1083,7 +1124,7 @@ Once all verification passes:
 | 2. State ownership | Medium | Low-medium | Second | Complete |
 | 3. Hook compatibility | Medium | Medium | Third | Complete |
 | 4. UI/API/events | Medium | Low | Fourth | Complete |
-| 5. Async IPC | Large | High | Only after 1–4 are stable | In progress (5.3–5.6 complete; default flip pending) |
+| 5. Async IPC | Large | High | Only after 1–4 are stable | Complete |
 | 6. Small improvements | Small | Low | Interleave with other phases | Proposed |
 
 Do not combine Phase 1 and Phase 5 in one change. Path conversion bugs and async

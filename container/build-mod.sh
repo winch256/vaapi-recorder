@@ -12,19 +12,14 @@ fi
 mkdir -p "$RECORDER_ROOT/mod/resources"
 install -m 0755 "$HELPER_BUILD" "$RECORDER_ROOT/mod/resources/vaapi-recorder-helper"
 
-# Always set the option explicitly: reusing a build directory that was once
-# configured with ON must not leak harness/async flags into a normal release build.
+# Always set the harness option explicitly: reusing a build directory that was
+# once configured for the harness must not leak playtest code into a release.
 if [ "${VAAPI_PLAYTEST:-0}" = "1" ]; then
     PLAYTEST_ARG="-DVAAPI_PLAYTEST=ON"
 else
     PLAYTEST_ARG="-DVAAPI_PLAYTEST=OFF"
 fi
-if [ "${VAAPI_ASYNC_IPC:-0}" = "1" ]; then
-    ASYNC_ARG="-DVAAPI_ASYNC_IPC=ON"
-else
-    ASYNC_ARG="-DVAAPI_ASYNC_IPC=OFF"
-fi
-BUILD_ARGS="-- $PLAYTEST_ARG $ASYNC_ARG"
+BUILD_ARGS="-- $PLAYTEST_ARG"
 podman run --rm \
     -v "$RECORDER_ROOT:/workspace:z" \
     -w /workspace/mod \

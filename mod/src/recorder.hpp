@@ -4,7 +4,6 @@
 #include <Geode/loader/Event.hpp>
 
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -15,16 +14,9 @@
 #include <utility>
 #include <vector>
 
-#ifdef VAAPI_ASYNC_IPC
 #include <Geode/utils/async.hpp>
 #include <arc/sync/Notify.hpp>
 #include <arc/runtime/Runtime.hpp>
-#else
-// Sync lifecycle/audio workers only. The async build uses Arc tasks and never
-// includes or instantiates any std::jthread/stop_token plumbing.
-#include <stop_token>
-#include <thread>
-#endif
 
 #include "audio.hpp"
 #include "ipc.hpp"
@@ -108,12 +100,9 @@ public:
     void publishDuplicate();
     void release(size_t slot);
 
-    WaitResult wait(Message& out);
-#ifdef VAAPI_ASYNC_IPC
     /// Async waiter for the Arc runtime. Parks on a Notify so publish/discard/stop
     /// wake the lifecycle task immediately, with no polling sleep.
     arc::Future<WaitResult> waitAsync(Message& out);
-#endif
     bool consumeDiscard();
     /// Invalidates queued frames and frees their slots for the next attempt.
     void requestDiscard();
@@ -136,12 +125,9 @@ private:
     std::vector<uint8_t> m_lastFrame;
     bool m_hasLastFrame = false;
     std::mutex m_mutex;
-    std::condition_variable m_notEmpty;
-#ifdef VAAPI_ASYNC_IPC
     // Wakes waitAsync() without holding m_mutex. The coroutine rechecks the
     // queue under the lock after every wake.
     arc::Notify m_notify;
-#endif
     std::atomic<bool> m_discardRequested{false};
     std::atomic<uint64_t> m_generation{0};
     size_t m_frameSize = 0;
@@ -214,7 +200,6 @@ public:
 private:
     struct Session;
 
-#ifdef VAAPI_ASYNC_IPC
     arc::Future<> runLifecycleAsync(std::shared_ptr<Session> session);
     arc::Future<> runVideoWorkerAsync(std::shared_ptr<Session> session);
     arc::Future<> runAudioWorkerAsync(std::shared_ptr<Session> session);
@@ -222,13 +207,6 @@ private:
     /// keeps a wedged audio socket from holding the session open forever.
     arc::Future<bool> waitForAudioDoneAsync(std::shared_ptr<Session> session);
     arc::Future<> finalizeAndReportAsync(std::shared_ptr<Session> session, uint32_t sentFrames);
-    void finishSessionStateAsync(std::shared_ptr<Session> session);
-#else
-    void lifecycle(std::stop_token stopToken);
-    void runSession(std::shared_ptr<Session> session);
-    void runVideoWorker(std::shared_ptr<Session> session);
-    void audioWorker(std::shared_ptr<Session> session);
-#endif
     void finishSessionState(std::shared_ptr<Session> const& session);
     void teardownCapture(bool flushPending);
     void flushPendingFrames();
@@ -239,19 +217,10 @@ private:
 
     std::unique_ptr<RenderTexture> m_renderTexture;
     std::shared_ptr<Session> m_session;
-#ifdef VAAPI_ASYNC_IPC
     // One task per session, spawned by start(). shutdown uses TaskHolder's
     // abort; stop()/cancel() use the session flags so the task can still send
     // the FINAL/ABORT markers and finish session state before exiting.
     geode::async::TaskHolder<void> m_lifecycleTask;
-#else
-    std::jthread m_lifecycle;
-    // Command channel for the persistent sync lifecycle thread.
-    std::mutex m_commandMutex;
-    std::condition_variable m_commandCv;
-    std::shared_ptr<Session> m_pendingSession;
-    bool m_shutdown = false;
-#endif
     std::atomic<RecorderState> m_state{RecorderState::Idle};
     // Main-thread hook state. None of these are touched by the workers.
     bool m_capturing = false;

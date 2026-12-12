@@ -2,7 +2,7 @@
 
 Standalone Geometry Dash recording mod for Linux/Wine/Bottles with a native AV1 VAAPI hardware-encoding helper.
 
-**Status:** v0.9.1, protocol v9. The helper hardening (commit semantics/watchdog), async session start, PBO async readback, and Phase 1 portable paths/packaging are complete. Audio-first AV1+FLAC recording works through Wine; deterministic in-game playtests cover the main matrix, with manual visual/audio feel checks still useful.
+**Status:** v0.9.1, protocol v9. The helper hardening (commit semantics/watchdog), async session start, PBO async readback, and Phases 1–5 (portable paths/packaging through coroutine-based IPC) are complete. Audio-first AV1+FLAC recording works through Wine; deterministic in-game playtests cover the main matrix, with manual visual/audio feel checks still useful.
 
 ## Quick start
 

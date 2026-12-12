@@ -244,14 +244,7 @@ def preflight(args) -> None:
     if args.build:
         # The mod package bundles the helper, so build the helper first.
         run_script("container/build-helper.sh")
-        env = {"VAAPI_PLAYTEST": "1"}
-        async_ipc = os.environ.get("VAAPI_ASYNC_IPC")
-        if async_ipc == "1":
-            env["VAAPI_ASYNC_IPC"] = "1"
-            log("build mode: VAAPI_ASYNC_IPC=ON")
-        else:
-            log("build mode: VAAPI_ASYNC_IPC=OFF")
-        run_script("container/build-mod.sh", env)
+        run_script("container/build-mod.sh", {"VAAPI_PLAYTEST": "1"})
     if args.install:
         run_script("scripts/install.sh")
 

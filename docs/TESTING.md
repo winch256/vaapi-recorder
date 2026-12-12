@@ -102,7 +102,7 @@ Expected: no leftover `vaapi-recorder-*` files after the helper exits. While an 
 
 ### Async IPC wrapper test
 
-The `VAAPI_ASYNC_IPC` socket wrapper can be exercised without Wine or the game:
+The Arc IPC socket wrappers can be exercised without Wine or the game:
 
 ```sh
 ./scripts/run-async-ipc-test.sh
@@ -114,17 +114,13 @@ in-process mock video/audio helpers. It verifies the handshake and path ack,
 PCM/reset/final flow, and cancellation before and during connect. Expected
 output ends with `async IPC wrapper test: ok`.
 
-The async lifecycle and audio workers are validated in-game. To run the playtest
-suite against them instead of the default `std::jthread` path, build and install
-with the switch enabled:
+The lifecycle and audio workers run on the Arc runtime in every build. To run
+the playtest suite against them, build and install a harness build:
 
 ```sh
-VAAPI_PLAYTEST=1 VAAPI_ASYNC_IPC=1 ./container/build-mod.sh
+VAAPI_PLAYTEST=1 ./container/build-mod.sh
 ./scripts/playtest/run.sh --install --case async-start
 ```
-
-The default release build remains on the `std::jthread` path until the
-compile-time switch is flipped.
 
 ## 3. Direct-setting and suffix checks
 

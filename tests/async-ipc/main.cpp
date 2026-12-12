@@ -1,9 +1,9 @@
-// Host-side test for the VAAPI_ASYNC_IPC wrapper.
+// Host-side test for the Arc IPC wrappers.
 //
 // The test starts small in-process mock video/audio helpers, then exercises the
-// synchronous IpcClient/AudioIpcClient facades and the AsyncIpc cancellation
-// path. It deliberately uses the same ipc.cpp as the mod, so a successful run
-// proves the coroutine framing matches shared/protocol.hpp.
+// AsyncIpc/AsyncAudioIpc coroutines and their cancellation path. It deliberately
+// uses the same ipc.cpp as the mod, so a successful run proves the coroutine
+// framing matches shared/protocol.hpp.
 
 #include "ipc.hpp"
 #include "protocol.hpp"
@@ -25,6 +25,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace proto = vaapi_recorder::protocol;
@@ -381,10 +382,11 @@ void testVideoIpc(arc::Runtime& runtime) {
         videoServer(server.acceptOne(), settings.output, serverResult);
     });
 
-    IpcClient ipc;
-    std::string error;
-    CHECK(ipc.connect(settings, error));
-    CHECK(error.empty());
+    AsyncIpc ipc;
+    auto block = [&](arc::Future<arc::Result<>> future) {
+        return runtime.blockOn(std::move(future));
+    };
+    CHECK(block(ipc.connect(settings, nullptr)));
     CHECK(ipc.connected());
     CHECK(ipc.outputPath() == settings.output + ".ack");
 
@@ -394,25 +396,21 @@ void testVideoIpc(arc::Runtime& runtime) {
         for (size_t i = 0; i < frame.size(); ++i) {
             frame[i] = static_cast<uint8_t>((index * 131u + i) * 31u);
         }
-        CHECK(ipc.sendFrame(frame.data(), frame.size(), index, error));
-        CHECK(error.empty());
+        CHECK(block(ipc.sendFrame(frame.data(), frame.size(), index)));
     }
 
-    CHECK(ipc.discardAttempt(7, error));
-    CHECK(error.empty());
+    CHECK(block(ipc.discardAttempt(7)));
     CHECK(ipc.outputPath() == settings.output + ".reset7");
 
     for (uint32_t index = 0; index < 4; ++index) {
         for (size_t i = 0; i < frame.size(); ++i) {
             frame[i] = static_cast<uint8_t>((index * 131u + i) * 31u);
         }
-        CHECK(ipc.sendFrame(frame.data(), frame.size(), index, error));
-        CHECK(error.empty());
+        CHECK(block(ipc.sendFrame(frame.data(), frame.size(), index)));
     }
 
     proto::FinalStatus status{};
-    CHECK(ipc.finish(4, 96'000, status, error));
-    CHECK(error.empty());
+    CHECK(block(ipc.finish(4, 96'000, status)));
     CHECK(status.magic == proto::kStatusMagic);
     CHECK(status.ok == 1);
     CHECK(status.frames == 4);
@@ -438,40 +436,37 @@ void testVideoIpc(arc::Runtime& runtime) {
     }
 }
 
-void testAudioIpc() {
+void testAudioIpc(arc::Runtime& runtime) {
     Server server;
     CHECK(server.valid());
 
     AudioServerResult serverResult;
     std::thread serverThread([&] { audioServer(server.acceptOne(), serverResult); });
 
-    AudioIpcClient audio;
-    std::string error;
-    CHECK(audio.connect(server.port(), 0x8877665544332211ull, 48'000, 2, error));
-    CHECK(error.empty());
+    AsyncAudioIpc audio;
+    auto block = [&](arc::Future<arc::Result<>> future) {
+        return runtime.blockOn(std::move(future));
+    };
+    CHECK(block(audio.connect(server.port(), 0x8877665544332211ull, 48'000, 2, nullptr)));
     CHECK(audio.connected());
 
     std::vector<float> pcm(4800 * 2, 0.25f);
     uint64_t sampleIndex = 0;
     for (uint32_t index = 0; index < 3; ++index) {
-        CHECK(audio.sendPcm(reinterpret_cast<uint8_t const*>(pcm.data()),
-                            pcm.size() * sizeof(float), 0, sampleIndex, error));
-        CHECK(error.empty());
+        CHECK(block(audio.sendPcm(reinterpret_cast<uint8_t const*>(pcm.data()),
+                                  pcm.size() * sizeof(float), 0, sampleIndex)));
         sampleIndex += pcm.size() / 2;
     }
 
-    CHECK(audio.reset(1, error));
-    CHECK(error.empty());
+    CHECK(block(audio.reset(1)));
     sampleIndex = 0;
     for (uint32_t index = 0; index < 2; ++index) {
-        CHECK(audio.sendPcm(reinterpret_cast<uint8_t const*>(pcm.data()),
-                            pcm.size() * sizeof(float), 1, sampleIndex, error));
-        CHECK(error.empty());
+        CHECK(block(audio.sendPcm(reinterpret_cast<uint8_t const*>(pcm.data()),
+                                  pcm.size() * sizeof(float), 1, sampleIndex)));
         sampleIndex += pcm.size() / 2;
     }
 
-    CHECK(audio.finish(1, sampleIndex, error));
-    CHECK(error.empty());
+    CHECK(block(audio.finish(1, sampleIndex)));
     CHECK(!audio.connected());
 
     serverThread.join();
@@ -538,7 +533,7 @@ int main() {
     arc::setGlobalRuntime(runtime.get());
 
     testVideoIpc(*runtime);
-    testAudioIpc();
+    testAudioIpc(*runtime);
     testCancellation(*runtime);
 
     if (g_failures == 0) {
