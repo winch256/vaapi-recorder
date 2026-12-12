@@ -1,6 +1,6 @@
 # Docs-Driven Improvement Plan
 
-Status: Phases 1–5 complete; Phase 6 proposed.
+Status: Phases 1–6 complete.
 
 This plan lists changes to the VAAPI Recorder mod that are directly motivated by
 the Geode documentation in `gd-mod-workspace/docs`. It is intentionally ordered
@@ -1080,6 +1080,7 @@ with `VAAPI_ASYNC_IPC=ON` — and compare results.
 
 **Priority:** low
 **Risk:** low
+**Status:** complete
 **Primary docs:** `tutorials/utils.md`, `mods/guidelines-tips.md`,
 `tutorials/migrate-v6.md`, `mods/settings.md`, `getting-started/sdk.md`,
 `mods/configuring.md`
@@ -1106,6 +1107,42 @@ with `VAAPI_ASYNC_IPC=ON` — and compare results.
    - Set `CPM_SOURCE_CACHE` in build docs/CI.
    - Add a `.gitignore` for `mod/build-win/` if this becomes a git repository.
 
+
+### Outcome
+
+- `wine_spawn.cpp` writes and reads launch/status files through
+  `geode::utils::file::{writeString,readString}` and reports file errors instead
+  of relying on `std::ofstream`/`std::ifstream` state.
+- Recording-session tokens are generated from `std::random_device` when
+  available, but startup now catches entropy failures and falls back to a mixed
+  time/address xorshift64* token so token generation cannot throw.
+- `sanitizeLevelName` keeps ASCII alphanumerics and collapses each non-ASCII
+  UTF-8 code point into a single `_`, avoiding invalid UTF-8 output for
+  non-ASCII level names.
+- Settings were reorganized with a **Controls** title and an **Advanced** group
+  (`frame-queue-depth`, `use-pbo`, `debug-timing`). `fps`, queue depth, encoder
+  numeric settings, and keyframe interval now declare slider/input metadata;
+  ffmpeg/device descriptions explain when to change them.
+- `auto-stop-mode` was replaced by the boolean `wait-for-music-end` setting.
+  The runtime still accepts the legacy string setting when the boolean is absent,
+  so existing configs keep their behavior.
+- Metadata/build hygiene: `CMakeLists.txt` version synced to `v0.9.1`,
+  `mod.json` gained `links`/`issues` and uses `utility`+`offline` tags, and
+  `README.md` documents the container build cache (`CPM_SOURCE_CACHE` is set by
+  the Geode build image). The repo already had a `.gitignore` covering
+  `mod/build-win/`.
+
+### Verification
+
+- `./scripts/run-async-ipc-test.sh` passes (`async IPC wrapper test: ok`).
+- `./container/build-mod.sh` (release, Podman `gd-recorder-build:local`)
+  configures, compiles, and packages `mod/build-win/wing.vaapi-recorder.geode`.
+- `VAAPI_PLAYTEST=1 ./container/build-mod.sh` + `./scripts/playtest/run.sh --install --matrix`
+  (dedicated `Geometry Dash Auto Testing` bottle): **PASS** (29/29 cases +
+  force-TPS cross-checks; `stop-after-seconds` 47 checks; force-TPS on=444/off=444
+  frames, 7.400s/7.400s; no leftover helper processes or new `/dev/shm` leftovers).
+  Matrix summary: `playtest-matrix-20261212-030604.json`.
+
 ### Acceptance criteria
 
 - Launch-script write failures produce a recorder error instead of a silent
@@ -1125,7 +1162,7 @@ with `VAAPI_ASYNC_IPC=ON` — and compare results.
 | 3. Hook compatibility | Medium | Medium | Third | Complete |
 | 4. UI/API/events | Medium | Low | Fourth | Complete |
 | 5. Async IPC | Large | High | Only after 1–4 are stable | Complete |
-| 6. Small improvements | Small | Low | Interleave with other phases | Proposed |
+| 6. Small improvements | Small | Low | Interleave with other phases | Complete |
 
 Do not combine Phase 1 and Phase 5 in one change. Path conversion bugs and async
 socket bugs produce very similar symptoms (helper fails to start), which makes

@@ -1,10 +1,10 @@
 #include "wine_spawn.hpp"
 
 #include <Geode/loader/Log.hpp>
+#include <Geode/utils/file.hpp>
 
 #include <windows.h>
 
-#include <fstream>
 #include <sstream>
 #include <string>
 
@@ -44,26 +44,18 @@ std::string trimTrailingNewlines(std::string value) {
 }
 
 bool writeFile(std::string const& path, std::string const& contents, std::string& error) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        error = "could not create helper launch script " + path;
-        return false;
-    }
-    out << contents;
-    out.close();
-    if (!out) {
-        error = "could not write helper launch script " + path;
+    auto result = geode::utils::file::writeString(path, contents);
+    if (result.isErr()) {
+        error = "could not write helper launch script " + path + ": " + result.unwrapErr().toString();
         return false;
     }
     return true;
 }
 
 bool readFile(std::string const& path, std::string& contents) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return false;
-    std::ostringstream buffer;
-    buffer << in.rdbuf();
-    contents = buffer.str();
+    auto result = geode::utils::file::readString(path);
+    if (result.isErr()) return false;
+    contents = result.unwrap();
     return true;
 }
 

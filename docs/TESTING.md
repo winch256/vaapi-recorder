@@ -272,7 +272,7 @@ the resulting video for orientation and shader/visual regressions.
 * Die and respawn during a recording. Confirm the helper log shows a discard, the IPC worker continues without a new helper process, no partial MP4 appears in the output directory, and the final video contains only the attempt after the last respawn.
 * Leave a level while recording (pause → exit). Confirm the "footage discarded" notice, the helper log shows `recording aborted`, and no new MP4 or `.status.json` appears in the output directory.
 * Finish the level (or quit) to stop; verify output duration and frame rate. With **Force High TPS** on, the preview should run at normal speed (not a quarter-speed slow motion) and the final video/audio duration should match the attempt. Time warp can still intentionally change wall-clock duration.
-* With **Automatic Stop** set to **Delay + music end**, complete a level whose song is still playing on the results screen. Confirm the Geode log shows `Auto-stop waiting for background music to stop at ...` and later `Auto-stop at ...: background music stopped`; the recording must continue past `endscreen-seconds` until the song stops. Pressing the stop keybind or exiting the level while waiting must still finalize or discard normally.
+* With **Wait for Music End** enabled, complete a level whose song is still playing on the results screen. Confirm the Geode log shows `Auto-stop waiting for background music to stop at ...` and later `Auto-stop at ...: background music stopped`; the recording must continue past `endscreen-seconds` until the song stops. Pressing the stop keybind or exiting the level while waiting must still finalize or discard normally.
 * Repeat with a level whose song has already finished (or no song). Confirm recording stops at `endscreen-seconds`. The level-complete fanfare is a sound effect, not the music channel, so this mode does not wait for it in that case.
 * Switch **Automatic Stop** to **Fixed delay** and confirm the old behavior: recording stops after `endscreen-seconds` even while music is still playing.
 * Play music/effects while recording; confirm the final MP4 has audible stereo audio in sync after a reset. There must be no constant offset from helper startup: the first sound in the file belongs to the first captured frame, not to the menu/startup delay. Disable **Record Game Audio** and confirm the next file has no audio stream.
@@ -305,7 +305,7 @@ the resulting video for orientation and shader/visual regressions.
   gameplay segment should match a no-speedhack run), finish cleanly, and leave
   no stuck accumulator. Audio is captured in real time, so at Speedhack ≠ 1 the
   audio track will be shorter than the video (about half at 2x) and the
-  `Delay + music end` tail is longer in simulation time; treat that as the known
+  music-end wait tail is longer in simulation time; treat that as the known
   clock-model limitation, not a hook-ordering failure. FPS Bypass at the monitor
   refresh rate (for example 180) is a constant and does not change
   simulation-time capture. Do not run EclipseMenu's internal recorder at the

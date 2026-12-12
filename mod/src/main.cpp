@@ -23,6 +23,8 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <ctime>
 #include <random>
 #include <string>
 #include <string_view>
@@ -91,16 +93,23 @@ std::string baseName(std::string const& path) {
 }
 
 std::string sanitizeLevelName(std::string value) {
-    for (char& c : value) {
-        if (std::isalnum(static_cast<unsigned char>(c))) continue;
-        c = '_';
-    }
-    // Collapse repeated underscores to keep filenames tidy.
     std::string result;
-    for (char c : value) {
-        if (c == '_' && !result.empty() && result.back() == '_') continue;
-        result.push_back(c);
+    result.reserve(value.size());
+    // Walk UTF-8 code units but only keep ASCII alphanumerics. This avoids
+    // splitting multi-byte sequences (a raw byte test could emit invalid UTF-8)
+    // while still producing a safe filename on both the sandbox and Windows.
+    for (unsigned char c : value) {
+        if (c < 0x80 && std::isalnum(c)) {
+            result.push_back(static_cast<char>(c));
+            continue;
+        }
+        // Skip UTF-8 continuation bytes so a single non-ASCII code point becomes
+        // one underscore, not 2-4 underscores.
+        if (c >= 0x80 && (c & 0b1100'0000) == 0b1000'0000) continue;
+        if (!result.empty() && result.back() == '_') continue;
+        result.push_back('_');
     }
+    while (!result.empty() && result.back() == '_') result.pop_back();
     if (result.empty()) result = "level";
     return result;
 }
@@ -276,9 +285,17 @@ RecorderSettings buildRecorderSettings(GJGameLevel* level, SessionOverrides cons
     settings.endscreenSeconds = std::clamp(
         overrides.endscreenSeconds.value_or(doubleSetting("endscreen-seconds")), 0.0, 30.0
     );
-    settings.autoStopOnMusic = overrides.autoStopOnMusic.value_or(
-        stringSetting("auto-stop-mode") == "Delay + music end"
-    );
+    // Prefer the new boolean setting. Keep the legacy string setting as a
+    // fallback so existing configs keep their behavior after upgrades.
+    bool waitForMusicEnd = true;
+    if (auto setting = Mod::get()->getSetting("wait-for-music-end")) {
+        (void)setting;
+        waitForMusicEnd = boolSetting("wait-for-music-end");
+    } else {
+        auto autoStopMode = stringSetting("auto-stop-mode");
+        waitForMusicEnd = autoStopMode != "Fixed delay";
+    }
+    settings.autoStopOnMusic = overrides.autoStopOnMusic.value_or(waitForMusicEnd);
     settings.forceTps = overrides.forceTps.value_or(boolSetting("force-tps"));
     settings.hidePreview = overrides.hidePreview.value_or(boolSetting("hide-preview"));
     auto port = static_cast<uint16_t>(std::clamp<int64_t>(intSetting("ipc-port"), 1024, 65535));
@@ -345,8 +362,28 @@ RecorderSettings buildRecorderSettings(GJGameLevel* level, SessionOverrides cons
     }
     settings.sessionLog = overrides.sessionLog.value_or("");
 
-    std::random_device random;
-    settings.token = (static_cast<uint64_t>(random()) << 32) | random();
+    // std::random_device may throw on some implementations; keep recording
+    // startup non-throwing by falling back to a mixed time/address seed.
+    auto randomToken = []() -> uint64_t {
+        try {
+            std::random_device random;
+            std::uniform_int_distribution<uint32_t> dist;
+            auto token = (static_cast<uint64_t>(dist(random)) << 32) | dist(random);
+            if (token != 0) return token;
+        } catch (...) {
+        }
+        auto now = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count()
+        );
+        auto t = static_cast<uint64_t>(std::time(nullptr));
+        auto mix = now ^ (t << 32) ^ (t >> 3) ^ reinterpret_cast<uintptr_t>(&now);
+        // xorshift64* mix so a weak clock source still fills all bits.
+        mix ^= mix >> 12;
+        mix ^= mix << 25;
+        mix ^= mix >> 27;
+        return mix * 2685821657736338717ULL;
+    };
+    settings.token = randomToken();
     if (settings.token == 0) settings.token = 1;
 
     if (overrides.output) {

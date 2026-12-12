@@ -8,13 +8,23 @@
   "version": "v0.9.1",
   "developer": "wing",
   "description": "Records Geometry Dash on Wine with a native AV1 VAAPI helper and optional FMOD audio capture.",
-  "tags": ["utility", "performance"],
+  "tags": ["utility", "offline"],
+  "links": {
+    "source": "https://github.com/winch256/vaapi-recorder"
+  },
+  "issues": {
+    "url": "https://github.com/winch256/vaapi-recorder/issues"
+  },
   "resources": {
     "files": [
       "resources/vaapi-recorder-helper"
     ]
   },
   "settings": {
+    "controls-title": {
+      "type": "title",
+      "name": "Controls"
+    },
     "record-keybind": {
       "type": "keybind",
       "name": "Restart & Record / Stop",
@@ -29,9 +39,13 @@
     "fps": {
       "type": "int",
       "name": "Output FPS",
+      "description": "Number of video frames recorded per second. Higher values make motion smoother but increase encoding work and file size.",
       "default": 60,
       "min": 1,
-      "max": 120
+      "max": 120,
+      "control": {
+        "slider": true
+      }
     },
     "endscreen-seconds": {
       "type": "float",
@@ -39,27 +53,15 @@
       "description": "Minimum wait after level end before the automatic stop is considered. In Delay + music end mode, recording continues until the background music channel stops as well.",
       "default": 3.4,
       "min": 0.0,
-      "max": 30.0
+      "max": 30.0,
+      "control": {
+        "slider": false
+      }
     },
-    "auto-stop-mode": {
-      "type": "string",
-      "name": "Automatic Stop",
-      "description": "Fixed delay stops after Extra Seconds After Level End. Delay + music end also waits until Geometry Dash's background music channel has stopped playing.",
-      "default": "Delay + music end",
-      "one-of": ["Fixed delay", "Delay + music end"]
-    },
-    "frame-queue-depth": {
-      "type": "int",
-      "name": "Frame Queue Depth",
-      "description": "Buffered RGBA frames between capture and IPC. Higher values smooth out socket stalls but use more RAM; when full, the recorder sends duplicate frames instead of blocking gameplay.",
-      "default": 3,
-      "min": 1,
-      "max": 8
-    },
-    "use-pbo": {
+    "wait-for-music-end": {
       "type": "bool",
-      "name": "Async PBO Readback",
-      "description": "Advanced: reads frames through a small pixel-pack-buffer ring instead of waiting for glReadPixels on the game thread. Disable to fall back to synchronous readback if a driver shows corruption or instability under Wine.",
+      "name": "Wait for Music End",
+      "description": "After the end-screen delay, also wait until Geometry Dash's background music channel stops playing before finalizing. Disable to stop as soon as the delay expires.",
       "default": true
     },
     "record-audio": {
@@ -80,6 +82,27 @@
       "description": "Avoids double-rendering during FBO capture.",
       "default": false
     },
+    "advanced-title": {
+      "type": "title",
+      "name": "Advanced"
+    },
+    "frame-queue-depth": {
+      "type": "int",
+      "name": "Frame Queue Depth",
+      "description": "Buffered RGBA frames between capture and IPC. Higher values smooth out socket stalls but use more RAM; when full, the recorder sends duplicate frames instead of blocking gameplay.",
+      "default": 3,
+      "min": 1,
+      "max": 8,
+      "control": {
+        "slider": true
+      }
+    },
+    "use-pbo": {
+      "type": "bool",
+      "name": "Async PBO Readback",
+      "description": "Reads frames through a small pixel-pack-buffer ring instead of waiting for glReadPixels on the game thread. Disable to fall back to synchronous readback if a driver shows corruption or instability under Wine.",
+      "default": true
+    },
     "debug-timing": {
       "type": "bool",
       "name": "Log Timing Stats",
@@ -96,7 +119,10 @@
       "description": "Constant-quality level 1-51. Lower means better quality and larger files. 0 is invalid because ffmpeg treats it as unset.",
       "default": 20,
       "min": 1,
-      "max": 51
+      "max": 51,
+      "control": {
+        "slider": true
+      }
     },
     "async-depth": {
       "type": "int",
@@ -104,7 +130,10 @@
       "description": "Encoding parallelism. Higher may improve throughput; lower reduces latency and memory use.",
       "default": 4,
       "min": 1,
-      "max": 64
+      "max": 64,
+      "control": {
+        "slider": true
+      }
     },
     "b-depth": {
       "type": "int",
@@ -112,7 +141,10 @@
       "description": "Higher can improve compression at the cost of encoding work.",
       "default": 1,
       "min": 1,
-      "max": 4
+      "max": 4,
+      "control": {
+        "slider": true
+      }
     },
     "keyframe-seconds": {
       "type": "float",
@@ -120,7 +152,10 @@
       "description": "Converted to ffmpeg -g using Output FPS. Shorter intervals are easier to seek and edit.",
       "default": 2.0,
       "min": 0.5,
-      "max": 10.0
+      "max": 10.0,
+      "control": {
+        "slider": true
+      }
     },
     "tile-layout": {
       "type": "string",
@@ -150,13 +185,13 @@
     "ffmpeg-path": {
       "type": "string",
       "name": "ffmpeg Path (in sandbox)",
-      "description": "Linux path to ffmpeg inside the Bottles/Wine sandbox. Windows-style Z:\\ or C:\\ paths are converted automatically, and spaces are supported.",
+      "description": "Linux path to ffmpeg inside the Bottles/Wine sandbox. Windows-style Z:\\ or C:\\ paths are converted automatically, and spaces are supported. Change this only if ffmpeg is installed somewhere else in the sandbox.",
       "default": "/usr/bin/ffmpeg"
     },
     "vaapi-device": {
       "type": "string",
       "name": "VAAPI Render Node",
-      "description": "Linux VAAPI render node inside the Bottles/Wine sandbox, usually /dev/dri/renderD128.",
+      "description": "Linux VAAPI render node inside the Bottles/Wine sandbox, usually /dev/dri/renderD128. Change this only if your GPU exposes a different render node.",
       "default": "/dev/dri/renderD128"
     },
     "output-directory": {

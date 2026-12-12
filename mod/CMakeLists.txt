@@ -3,7 +3,8 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
-project(VAAPIRecorder VERSION 0.1.0 LANGUAGES CXX)
+# Keep in sync with mod.json "version".
+project(VAAPIRecorder VERSION 0.9.1 LANGUAGES CXX)
 
 option(VAAPI_PLAYTEST "Build the deterministic in-game playtest harness" OFF)
 

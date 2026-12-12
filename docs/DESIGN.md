@@ -20,7 +20,7 @@ Record Geometry Dash 2.2091 inside a Bottles/Wine prefix with a standalone Geode
 | Resolution | Always game framebuffer, even-dimension rounded | Faithful capture; manual resize caused crop/UI complexity |
 | Audio | Pass-through FMOD master DSP, dedicated PCM socket, sample-index clock | Audio cannot be dropped/padded/resampled; video may duplicate |
 | Files | Buffer in `/dev/shm`, never overwrite, no artifacts on abort | Avoid partial outputs and storage churn |
-| Auto-stop | Default `Delay + music end`; fallback `Fixed delay` | Captures post-complete tail while keeping a manual escape hatch |
+| Auto-stop | **Wait for Music End** on by default; off = fixed delay only | Captures post-complete tail while keeping a manual escape hatch |
 | State ownership | Per-level timing in `GJBaseGameLayer` Fields; pending/death/capture flags and force-TPS accumulator in `Recorder` | State resets with the level/session instead of leaking through file-scope globals |
 
 ## Protocol
@@ -36,4 +36,4 @@ regression harness.
 - **Force TPS cost:** real-time-correct, but the PBO copy/`glReadPixels` fallback and extra simulation can still hurt performance.
 - **Old Wine helper-start crash:** one pre-probe session ended after `Launching helper` with no diagnostic lines; not reproduced since probe removal. Investigate only if it recurs.
 - **A/V drift from missing render frames:** understood and intentionally deferred; do not implement duplicate-frame audio-clock compensation unless requested.
-- **Speedhack clock mismatch:** video is emitted on simulation time while PCM is captured in real time. At Speedhack ≠ 1 the audio track is shorter than the video (about half at 2x), and the `Delay + music end` tail grows in simulation time. Known and deferred; time-stretch or re-clock the PCM to the effective game speed if this becomes a requirement.
+- **Speedhack clock mismatch:** video is emitted on simulation time while PCM is captured in real time. At Speedhack ≠ 1 the audio track is shorter than the video (about half at 2x), and the music-end wait tail grows in simulation time. Known and deferred; time-stretch or re-clock the PCM to the effective game speed if this becomes a requirement.

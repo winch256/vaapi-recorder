@@ -2,7 +2,7 @@
 
 Standalone Geometry Dash recording mod for Linux/Wine/Bottles with a native AV1 VAAPI hardware-encoding helper.
 
-**Status:** v0.9.1, protocol v9. The helper hardening (commit semantics/watchdog), async session start, PBO async readback, and Phases 1–5 (portable paths/packaging through coroutine-based IPC) are complete. Audio-first AV1+FLAC recording works through Wine; deterministic in-game playtests cover the main matrix, with manual visual/audio feel checks still useful.
+**Status:** v0.9.1, protocol v9. The helper hardening (commit semantics/watchdog), async session start, PBO async readback, and Phases 1–6 (portable paths/packaging through coroutine-based IPC and small code/metadata polish) are complete. Audio-first AV1+FLAC recording works through Wine; deterministic in-game playtests cover the main matrix, with manual visual/audio feel checks still useful.
 
 ## Quick start
 
@@ -31,7 +31,7 @@ On a fresh install, recording works without editing any path settings. The `.geo
 * **Capture/encoding:** Records the game's real framebuffer through an FBO, with a 3-buffer PBO ring that issues `glReadPixels` asynchronously and copies the completed frame on the next tick (synchronous `glReadPixels` remains an opt-out fallback). The frames are encoded as AV1 with VAAPI (`av1_vaapi`) through a native helper launched by Wine `start /unix`, and the finalized MP4 is copied from `/dev/shm` to storage only after ffmpeg succeeds.
 * **Audio:** Optional FMOD master-mix capture is on by default. PCM is tapped by a pass-through DSP into a lock-free ring, streamed on a dedicated socket with monotonic sample indices, and muxed as lossless 32-bit FLAC. Audio is the clock; video may duplicate frames when encoding falls behind, but PCM is not padded, resampled, or frame-paced.
 * **Start/stop:** Level-menu **REC** arms recording, restart-and-record/stop keybind controls in-level recording, deaths/respawns discard the failed attempt and continue, exiting a level aborts the whole session, and output files never overwrite existing recordings (`_2`, `_3`, ...). Starting is asynchronous: the game thread only prepares capture and shows "Starting recording..." while a lifecycle worker launches the helper and completes the handshake. Starting again while a take is starting, recording, or finalizing is refused rather than overlapping.
-* **Automatic stop:** Default **Delay + music end** waits for `endscreen-seconds`, then for GD's background music channel to stop. **Fixed delay** restores the old delay-only behavior. The music wait has no timeout; the keybind is the manual escape hatch. Per-frame timing/visual settings are snapshotted at session start, so changes apply to the next recording.
+* **Automatic stop:** By default the recorder waits for `endscreen-seconds`, then for GD's background music channel to stop. Disable **Wait for Music End** to stop as soon as the delay expires. The music wait has no timeout; the keybind is the manual escape hatch. Per-frame timing/visual settings are snapshotted at session start, so changes apply to the next recording.
 * **Settings:** AV1 CQP (`-global_quality`, 1-51), async depth, B-frame depth, keyframe interval, optional tile layout, frame queue depth, async PBO readback, force-TPS, hide-preview, record-audio, and opt-in timing logs. Output resolution always matches the game framebuffer.
 
 ## Known limitations
@@ -54,7 +54,7 @@ On a fresh install, recording works without editing any path settings. The `.geo
 | `docs/PLAYTEST.md` | Deterministic in-game playtest automation using an embedded auto level |
 | `docs/IMPROVEMENT-PLAN.md` | Prioritized plan for docs-driven code, packaging, and compatibility improvements |
 | `container/` | Podman scripts and local build image |
-| `mod/` | Geode mod project (Win64, GD 2.2091, Geode 6.0.0) |
+| `mod/` | Geode mod project (Win64, GD 2.2091, Geode 6.x) |
 | `helper/` | Native Linux encoder helper project |
 | `scripts/` | Install/launch helpers, protocol self-test, and in-game playtest runner |
 | `shared/` | Shared wire protocol definitions |
