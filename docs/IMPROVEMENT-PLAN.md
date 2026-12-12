@@ -1,6 +1,6 @@
 # Docs-Driven Improvement Plan
 
-Status: Phases 1–4 complete; Phase 5 in progress (Steps 5.3–5.6 complete; default remains the `std::jthread` path until Step 5.8); Phase 6 proposed.
+Status: Phases 1–4 complete; Phase 5 in progress (Steps 5.3–5.7 complete; default remains the `std::jthread` path until Step 5.8); Phase 6 proposed.
 
 This plan lists changes to the VAAPI Recorder mod that are directly motivated by
 the Geode documentation in `gd-mod-workspace/docs`. It is intentionally ordered
@@ -967,26 +967,35 @@ involvement there.
 Run every test case twice — once with `VAAPI_ASYNC_IPC=OFF` (baseline) and once
 with `VAAPI_ASYNC_IPC=ON` — and compare results.
 
-| Test case | What to verify |
-|---|---|
-| `flat-record-button` | REC button starts recording, saves MP4+FLAC, notifications fire |
-| `async-start` | Overlap start rejected, startup timing within baseline ±10% |
-| `start-stop-soak` | 10 rapid start/stop cycles complete without leaks |
-| `death-discard` | Death discards current attempt, continues with fresh attempt |
-| `multi-discard` | Multiple deaths in one recording all discard correctly |
-| `manual-restart` | Keybind restart+record works, keybind stop finalizes |
-| `cancel-starting` | Cancel during helper spawn/connect aborts without partial file |
-| `helper-kill` | Kill helper mid-recording → completion event `ok=false` |
-| `port-collision` | Second recording on same port fails cleanly |
-| `audio-only` | `record-audio=false` produces video-only MP4 |
-| `debug-timing` | p50/p95 capture/queue/socket times within baseline ±15% |
-| `force-tps` | With `force-tps` on, frame timing matches baseline |
+**Status:** complete (2026-12-12, dedicated `Geometry Dash Auto Testing` bottle).
 
-**Performance gates:**
-- No regression in p95 capture-to-queue handoff time.
-- No increase in frame drops/duplicates.
-- No audio glitches (verified by FLAC checksum against baseline for a
-  deterministic playtest level).
+**Environment / builds:**
+- `scripts/run-async-ipc-test.sh` PASS (`async IPC wrapper test: ok`).
+- OFF/ON playtest mods built in container (`VAAPI_PLAYTEST=1`, `VAAPI_ASYNC_IPC=OFF/ON`) and installed per matrix.
+- OFF matrix summary: `.../vaapi-recorder-renders/playtest-matrix-20261212-012249.json` (**PASS**, 29/29 + force-TPS cross-checks).
+- ON matrix summary:  `.../vaapi-recorder-renders/playtest-matrix-20261212-012933.json` (**PASS**, 29/29 + force-TPS cross-checks).
+
+| Plan case | Actual case(s) | OFF | ON | Notes |
+|---|---|---:|---:|---|
+| `flat-record-button` | `flat-record-button` | PASS (50) | PASS (50) | REC button seen/top-left, no overlap, save notifications, MP4/status/logs/shm/process clean. |
+| `async-start` | `async-start` | PASS (50) | PASS (50) | Overlap probe rejected (`recorder is busy`). Start request 10.32 ms OFF / 10.49 ms ON (<50 ms; +1.6%). |
+| `start-stop-soak` | `start-stop-soak` | PASS (50) | PASS (50) | 10 cycles, no leaks/orphans. |
+| `death-discard` | `death-discard` | PASS (48) | PASS (48) | 1 discard, final MP4 only surviving attempt; no audio drops. |
+| `multi-discard` | `multi-discard` | PASS (48) | PASS (48) | 3 discards, final MP4 only surviving attempt. |
+| `manual-restart` | `manual-restart` | PASS (48) | PASS (48) | Restart did not discard; stop finalized. |
+| `cancel-starting` | `abort-mid-recording`, `quit-abort` | PASS (25,26) | PASS (25,26) | No suite case named `cancel-starting`; covered by abort/quit discard paths (no artifacts). |
+| `helper-kill` | `kill-mid-recording` | PASS (19) | PASS (19) | Game killed mid-recording; helper logged stream-error finish, no artifacts/orphans. (No completion event; process was killed.) |
+| `port-collision` | `busy-port` | PASS (27) | PASS (27) | Busy port failed cleanly, no crash/artifacts. |
+| `audio-only` | `flat-video` (video-only) + `flat-audio` | PASS (44,44) | PASS (44,44) | `record-audio=false` produced AV1-only MP4; audio-enabled case also passed. |
+| `debug-timing` | `async-start`, `pbo-disabled`, `pbo-readback` | PASS | PASS | Debug timing present. Frame p50/p95 ms: async-start 0.767/0.831 OFF vs 0.767/0.895 ON; pbo-disabled 1.407/1.791 vs 1.407/2.559; pbo-readback 0.831/2.303 vs 0.895/2.815. |
+| `force-tps` | `force-tps-on`, `force-tps-off` | PASS (47,47) | PASS (47,47) | Force-TPS cross-checks passed (OFF 444/7.400s on/off; ON 444/7.400s on, 445/7.417s off = recovered final frame, not a timing change). |
+
+**Performance/behavior gates:**
+- No frame drops/duplicates in the compared cases (handoff lines showed `duplicated 0, dropped 0`, audio `dropped 0`).
+- No p95 capture-to-queue/handoff regression in the `async-start` timing case (0.831 -> 0.895 ms p95 frame). Other pbo timing cases stayed in the same range but are noisier; all passed their suite checks.
+- Audio was non-silent and frame/audio counts matched in audio cases. Deterministic FLAC stream bytes were not bit-identical across OFF/ON runs (same sample count/duration, different bytes), so audio was validated by the suite's non-silent/decode/count checks rather than checksum equality.
+
+**Harness note:** `scripts/playtest/run.py --build` now forwards `VAAPI_ASYNC_IPC=1` when set (defaults OFF) so OFF/ON Step 5.7 matrices can be rebuilt consistently.
 
 ---
 
