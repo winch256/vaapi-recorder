@@ -33,7 +33,7 @@ covers the runtime process/data-flow design.
 ## Why this split
 
 * Geode mods are Windows DLLs; they cannot `fork()`, `exec()`, or call libva directly. Wine's `start /unix` bridges to a native ELF. The mod writes a per-session bootstrap script under the sandbox `/tmp` (`Z:\\tmp` from Wine) so helper/output paths with spaces and shell metacharacters survive the launch; the `start /unix` command line itself stays space-free.
-* The helper is bundled under `resources` in the `.geode`. The mod resolves it through `Mod::getResourcesDir()`, applies `chmod 0755` before launch, and falls back to the installer-managed copy if that fails. Path settings are Linux sandbox paths; `Z:\\` and `C:\\` inputs are converted by `sandbox_path` before they reach the helper.
+* The helper is bundled under `resources` in the `.geode`. The mod resolves it through `Mod::getResourcesDir()`, applies `chmod 0755` before launch, and falls back to the installer-managed copy if that fails. Because the `helper-path` setting default expands to Geode's pre-extraction unzip directory, an unedited setting is treated as a sentinel for `Mod::getResourcesDir()` instead of being used literally; any custom value is converted and used as-is. Path settings are Linux sandbox paths; `Z:\\` and `C:\\` inputs are converted by `sandbox_path` before they reach the helper.
 * The encoder stays native so it can use the sandbox's ffmpeg and `/dev/dri` without Wine/libva interop.
 * Everything runs **inside** the same Flatpak sandbox, so no host process or extra permission is involved. The Windows mod never opens Unix paths itself; the ack carries the planned path and `FinalStatus` reports the path actually written to storage.
 

@@ -1,6 +1,7 @@
 # Docs-Driven Improvement Plan
 
-Status: Phases 1–6 complete.
+Status: Phases 1–6 complete. Three optional verification items were skipped by
+request; see the notes in Phase 1, Step 5.1, and Step 5.7.
 
 This plan lists changes to the VAAPI Recorder mod that are directly motivated by
 the Geode documentation in `gd-mod-workspace/docs`. It is intentionally ordered
@@ -155,7 +156,8 @@ Verified in the dedicated playtest bottle:
 - [x] Relative/unconvertible helper path rejected with a conversion error.
 - [x] Default `{mod_save_dir}/renders` and installer-seeded output folders both
   record and are created automatically.
-- [ ] Non-ASCII output path (not exercised).
+- Skipped by request: non-ASCII output path. The conversion code preserves
+  UTF-8 by inspection, but this scenario was not exercised.
 
 ---
 
@@ -492,7 +494,7 @@ operations (connect, send, recv with timeouts), and busy-waited with
 
 ### Step 5.1: Build setup and feature flags
 
-**Status:** complete (commit `d934720`)
+**Status:** complete (commit `534873c`)
 
 **Files:** `mod/CMakeLists.txt`, `mod/src/recorder.hpp`, `mod/src/recorder.cpp`, `container/build-mod.sh`, `mod/mod.json`
 
@@ -530,7 +532,8 @@ operations (connect, send, recv with timeouts), and busy-waited with
 **Verification:**
 - [x] Container mod build with `VAAPI_ASYNC_IPC=OFF` (default): configured as disabled and packaged `mod/build-win/wing.vaapi-recorder.geode`.
 - [x] Container mod build with `VAAPI_ASYNC_IPC=ON` (clean cache): configured with Arc net enabled and packaged `mod/build-win/wing.vaapi-recorder.geode`.
-- [ ] In-game playtest matrix (not run for this scaffolding-only step).
+- Skipped by request: in-game playtest matrix for this scaffolding-only step.
+  The OFF/ON feature-flag builds were exercised by the Step 5.7 matrix.
 
 ---
 
@@ -961,9 +964,9 @@ involvement there.
 - [x] Async in-game abort/teardown smoke (`VAAPI_ASYNC_IPC=ON`):
   `quit-abort` PASS (26 checks; helper logged the abort marker, no artifacts,
   no leftover helper process or `/dev/shm` files).
-- [ ] A dedicated playtest that constructs/destroys `Recorder` mid-recording is
-  not part of the suite; destruction-time cancellation is covered by the
-  `TaskHolder` RAII/abort code path and the async IPC cancellation tests.
+- Skipped by request: a dedicated playtest that constructs/destroys `Recorder`
+  mid-recording. Destruction-time cancellation is covered by the `TaskHolder`
+  RAII/abort code path and the async IPC cancellation tests.
 
 ---
 

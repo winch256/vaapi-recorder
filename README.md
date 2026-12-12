@@ -62,6 +62,7 @@ On a fresh install, recording works without editing any path settings. The `.geo
 ## Build/install details
 
 * Builds with `ghcr.io/geode-sdk/geode:windows` through Podman; no local compiler needed.
+* Dependencies come from CPM; the Geode build image sets `CPM_SOURCE_CACHE=/cpm-cache`, and the persistent `mod/build-win/` directory keeps configured dependencies between builds.
 * The helper is bundled in the `.geode` (staged from `helper/bin/` by `build-mod.sh`); `scripts/install.sh` also keeps an installer-managed copy as a fallback. It is launched by the Windows mod via Wine `start /unix`. It bundles libstdc++/libgcc but uses sandbox glibc — a fully static binary gets SIGSYS in this setup.
 * Encoding runs inside the Bottles sandbox using its ffmpeg and `/dev/dri/renderD128`.
 * Video IPC uses `ipc-port` (27183 by default); PCM uses the adjacent port (27184).
