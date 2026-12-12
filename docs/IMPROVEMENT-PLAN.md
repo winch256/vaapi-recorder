@@ -725,7 +725,7 @@ arc::Future<> runLifecycleAsync(std::shared_ptr<Session> session) {
 
 ### Step 5.4: Make `FrameQueue` awaitable (remove 1 ms polling)
 
-**Status:** complete
+**Status:** complete (commit `4bcdda9`)
 
 **Files:** `mod/src/recorder.hpp` (`FrameQueue` class), `mod/src/recorder.cpp`
 
@@ -796,7 +796,7 @@ arc::Future<WaitResult> waitAsync(Message& out) {
 
 ### Step 5.5: Migrate the audio socket worker
 
-**Status:** complete (async in-game audio/discard/abort validation passed)
+**Status:** complete (async in-game audio/discard/abort validation passed; commit `ed5953b`)
 
 **Files:** `mod/src/recorder.cpp` (`audioWorker`), `mod/src/audio.hpp/cpp`
 
