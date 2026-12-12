@@ -114,8 +114,17 @@ in-process mock video/audio helpers. It verifies the handshake and path ack,
 PCM/reset/final flow, and cancellation before and during connect. Expected
 output ends with `async IPC wrapper test: ok`.
 
-The async lifecycle wiring itself lands in Step 5.3, so use the default build
-for the in-game playtest matrix until then.
+The async lifecycle and audio workers are validated in-game. To run the playtest
+suite against them instead of the default `std::jthread` path, build and install
+with the switch enabled:
+
+```sh
+VAAPI_PLAYTEST=1 VAAPI_ASYNC_IPC=1 ./container/build-mod.sh
+./scripts/playtest/run.sh --install --case async-start
+```
+
+The default release build remains on the `std::jthread` path until the
+compile-time switch is flipped.
 
 ## 3. Direct-setting and suffix checks
 

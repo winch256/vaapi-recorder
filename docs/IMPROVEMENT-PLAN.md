@@ -1,6 +1,6 @@
 # Docs-Driven Improvement Plan
 
-Status: Phases 1–4 complete; Phase 5 in progress (Steps 5.3–5.5 complete; default remains the `std::jthread` path until Step 5.8); Phase 6 proposed.
+Status: Phases 1–4 complete; Phase 5 in progress (Steps 5.3–5.6 complete; default remains the `std::jthread` path until Step 5.8); Phase 6 proposed.
 
 This plan lists changes to the VAAPI Recorder mod that are directly motivated by
 the Geode documentation in `gd-mod-workspace/docs`. It is intentionally ordered
@@ -456,7 +456,7 @@ Verification (container/scripts, per `docs/PLAYTEST.md`/`docs/TESTING.md`):
 
 **Priority:** medium, but large
 **Risk:** high (threading and real-time audio)
-**Status:** in progress (Steps 5.3–5.5 complete)
+**Status:** in progress (Steps 5.3–5.6 complete)
 **Primary docs:** `tutorials/async.md`
 
 ### Problem
@@ -900,6 +900,8 @@ involvement there.
 
 ### Step 5.6: Remove `std::jthread` and `std::stop_token` plumbing
 
+**Status:** complete (async in-game startup/abort smoke passed)
+
 **Files:** `mod/src/recorder.hpp`, `mod/src/recorder.cpp`
 
 **Tasks:**
@@ -922,6 +924,41 @@ involvement there.
   hot async path when `VAAPI_ASYNC_IPC=ON`.
 - `Recorder` destruction during recording cleanly aborts the async task and
   closes sockets.
+
+**Outcome:**
+- `recorder.hpp` now selects its worker types and headers by build:
+  `VAAPI_ASYNC_IPC` gets the Arc/TaskHolder includes, while `<stop_token>` and
+  `<thread>` are compiled only into the default `std::jthread` build. The
+  persistent lifecycle command channel (`m_commandMutex`, `m_commandCv`,
+  `m_pendingSession`, `m_shutdown`) moved under `#ifndef VAAPI_ASYNC_IPC`; the
+  async build no longer carries any of that sync-only state.
+- The async lifecycle remains one `TaskHolder<void>` per session, spawned by
+  `start()`. `stop()` and `cancel()` intentionally do **not** abort it: they set
+  the existing session flags so the task can finish the video/audio stream, send
+  the FINAL or ABORT markers, and run `finishSessionState`. `~Recorder()` is the
+  hard-abort path and calls `m_lifecycleTask.cancel()` plus
+  `Session::audioTask.cancel()` so no worker outlives the recorder. These
+  choices are commented in the code so a later cleanup cannot turn a normal stop
+  into a truncated recording.
+- The default build is unchanged: its persistent `std::jthread`, `stop_token`,
+  and condition-variable command channel remain until Step 5.8 flips the
+  default.
+- `docs/ARCHITECTURE.md` and `docs/TESTING.md` now describe the two worker
+  implementations instead of calling the jthread path the only one.
+
+**Verification:**
+- [x] Container mod build with `VAAPI_ASYNC_IPC=OFF` (default) succeeds.
+- [x] Container mod build with `VAAPI_ASYNC_IPC=ON` succeeds.
+- [x] `./scripts/run-async-ipc-test.sh` → `async IPC wrapper test: ok`.
+- [x] Async in-game startup/finalize smoke (`VAAPI_ASYNC_IPC=ON`):
+  `async-start` PASS (50 checks; output/status/helper/logs/process/shm clean,
+  start request 10.55 ms, overlap probe rejected).
+- [x] Async in-game abort/teardown smoke (`VAAPI_ASYNC_IPC=ON`):
+  `quit-abort` PASS (26 checks; helper logged the abort marker, no artifacts,
+  no leftover helper process or `/dev/shm` files).
+- [ ] A dedicated playtest that constructs/destroys `Recorder` mid-recording is
+  not part of the suite; destruction-time cancellation is covered by the
+  `TaskHolder` RAII/abort code path and the async IPC cancellation tests.
 
 ---
 
@@ -1037,7 +1074,7 @@ Once all verification passes:
 | 2. State ownership | Medium | Low-medium | Second | Complete |
 | 3. Hook compatibility | Medium | Medium | Third | Complete |
 | 4. UI/API/events | Medium | Low | Fourth | Complete |
-| 5. Async IPC | Large | High | Only after 1–4 are stable | In progress (5.3 code wired, async validation pending) |
+| 5. Async IPC | Large | High | Only after 1–4 are stable | In progress (5.3–5.6 complete; default flip pending) |
 | 6. Small improvements | Small | Low | Interleave with other phases | Proposed |
 
 Do not combine Phase 1 and Phase 5 in one change. Path conversion bugs and async

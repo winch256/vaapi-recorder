@@ -11,9 +11,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <stop_token>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -21,6 +19,11 @@
 #include <Geode/utils/async.hpp>
 #include <arc/sync/Notify.hpp>
 #include <arc/runtime/Runtime.hpp>
+#else
+// Sync lifecycle/audio workers only. The async build uses Arc tasks and never
+// includes or instantiates any std::jthread/stop_token plumbing.
+#include <stop_token>
+#include <thread>
 #endif
 
 #include "audio.hpp"
@@ -237,14 +240,18 @@ private:
     std::unique_ptr<RenderTexture> m_renderTexture;
     std::shared_ptr<Session> m_session;
 #ifdef VAAPI_ASYNC_IPC
+    // One task per session, spawned by start(). shutdown uses TaskHolder's
+    // abort; stop()/cancel() use the session flags so the task can still send
+    // the FINAL/ABORT markers and finish session state before exiting.
     geode::async::TaskHolder<void> m_lifecycleTask;
 #else
     std::jthread m_lifecycle;
-#endif
+    // Command channel for the persistent sync lifecycle thread.
     std::mutex m_commandMutex;
     std::condition_variable m_commandCv;
     std::shared_ptr<Session> m_pendingSession;
     bool m_shutdown = false;
+#endif
     std::atomic<RecorderState> m_state{RecorderState::Idle};
     // Main-thread hook state. None of these are touched by the workers.
     bool m_capturing = false;

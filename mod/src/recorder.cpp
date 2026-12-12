@@ -13,10 +13,11 @@
 #include <array>
 #include <chrono>
 #include <string_view>
-#include <thread>
 
 #ifdef VAAPI_ASYNC_IPC
 #include <arc/time/Timeout.hpp>
+#else
+#include <thread>
 #endif
 
 namespace {
@@ -712,9 +713,8 @@ Recorder::Recorder() {
     m_lifecycle = std::jthread([this](std::stop_token stopToken) {
         lifecycle(std::move(stopToken));
     });
-#else
-    // VAAPI_ASYNC_IPC: lifecycle task is spawned by start() (Step 5.3).
 #endif
+    // VAAPI_ASYNC_IPC: the lifecycle task is spawned per session by start().
 }
 
 Recorder::~Recorder() {
@@ -731,6 +731,9 @@ Recorder::~Recorder() {
 #endif
     }
 #ifdef VAAPI_ASYNC_IPC
+    // Destruction is the only hard-abort path. The TaskHolder cancels the
+    // in-flight coroutine; stop()/cancel() deliberately use the session flags
+    // so the task can still send FINAL/ABORT and run finishSessionState.
     m_lifecycleTask.cancel();
 #else
     {
@@ -1494,13 +1497,11 @@ bool Recorder::start(RecorderSettings settings, std::string& error) {
     }
 
 #ifdef VAAPI_ASYNC_IPC
-    // Step 5.3: run the lifecycle on the Arc runtime instead of the jthread.
-    // The TaskHolder owns the task; start() only launches it.
-    (void)this;
-    auto sessionCopy = session;
+    // Run the lifecycle as an Arc task owned by the recorder. stop()/cancel()
+    // signal it through the session flags; only Recorder destruction aborts it.
     m_lifecycleTask.spawn(
         "VAAPI Recorder lifecycle",
-        [this, sessionCopy]() { return runLifecycleAsync(sessionCopy); },
+        [this, session]() { return runLifecycleAsync(session); },
         []() {}
     );
 #else

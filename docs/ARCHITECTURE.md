@@ -43,15 +43,16 @@ covers the runtime process/data-flow design.
 Finalizing -> Idle`, plus `Aborting`. `start()` does only main-thread work
 (validate the level, snapshot settings, convert and validate every sandbox path,
 create the output folder, attach the audio DSP, allocate the frame ring, create
-the FBO/projection delegate) and then queues the session to one owned lifecycle
-thread. That thread spawns the helper, connects both loopback
-sockets, and completes the v9 handshake; only then does the state become
-`Recording` and the started callback fire. `captureFrame()` and the auto-stop
+the FBO/projection delegate) and then hands the session to one owned lifecycle
+worker (an Arc task when `VAAPI_ASYNC_IPC` is on, a persistent `std::jthread`
+otherwise). That worker spawns the helper, connects both loopback sockets, and
+completes the v9 handshake; only then does the state become `Recording` and the
+started callback fire. `captureFrame()` and the auto-stop
 hooks require `Recording`, so frames and stop timers cannot run during
 `Starting`.
 
 `stop()` moves `Recording -> Finalizing` and tears down capture immediately;
-the lifecycle thread drains the frame/audio queues and waits for `FinalStatus`
+the lifecycle worker drains the frame/audio queues and waits for `FinalStatus`
 before the state returns to `Idle`. `cancel()` moves `Starting` or `Recording`
 to `Aborting`, sets the session abort flags (interrupting connect retries if the
 helper is still starting), and discards the attempt. `isBusy()` covers every
@@ -148,9 +149,9 @@ Frame emission uses simulation time, not wall time: `m_totalTime` accumulates th
 
 * **Game/main thread:** hooks, FBO render, PBO issue/poll/copy, synchronous `glReadPixels` fallback, reserving/publishing ring slots, settings snapshot, and capture teardown. Never touches a socket and never waits for helper startup or the workers (the stop-time PBO flush is bounded to 100 ms).
 * **FMOD audio thread:** calls the pass-through DSP, copies interleaved stereo PCM into the session's lock-free `AudioQueue`, and never allocates or waits on IPC.
-* **Lifecycle worker:** one owned `std::jthread` per `Recorder`. It owns spawn, both connect loops, the v9 handshake, the video send loop, and finalization; it joins the session's audio worker before returning to `Idle`.
-* **Video worker:** the lifecycle worker itself sends real or duplicate video frames on the Winsock2 video socket, handles discard controls/acks, then waits for the final status.
-* **Audio worker:** an owned `std::jthread` inside the session owns the dedicated PCM socket and scratch buffer. It waits for the first-frame gate, then drains the ring continuously, sends sample-indexed chunks, applies generation resets, and finally drains the DSP tail and sends the audio final marker with the final sample count. The `shared_ptr<Session>` keeps buffers alive until both workers finish; the destructor aborts, stops the queue, and joins the lifecycle worker.
+* **Lifecycle worker:** one owned worker per `Recorder`: an `async::TaskHolder` task per session in `VAAPI_ASYNC_IPC` builds, or a persistent `std::jthread` otherwise. It owns spawn, both connect loops, the v9 handshake, the video send loop, and finalization; it waits for the session's audio worker before returning to `Idle`.
+* **Video worker:** the lifecycle worker itself sends real or duplicate video frames on the video socket, handles discard controls/acks, then waits for the final status.
+* **Audio worker:** an owned worker inside the session: an `async::TaskHolder` task in async builds or a `std::jthread` otherwise. It owns the dedicated PCM socket and scratch buffer. It waits for the first-frame gate, then drains the ring continuously, sends sample-indexed chunks, applies generation resets, and finally drains the DSP tail and sends the audio final marker with the final sample count. The `shared_ptr<Session>` keeps buffers alive until both workers finish; destruction cancels the Arc tasks (or aborts and joins the jthreads), stops the queue, and closes the sockets.
 * **Helper process:** one thread reads the video socket, another reads the PCM socket; ffmpeg video encoding runs as a child reading one pipe, then a short second ffmpeg process muxes the RAM video and PCM in RAM.
 
 ## Direct encoding settings
